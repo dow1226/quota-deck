@@ -1,0 +1,39 @@
+{
+  "extraStatuslineCommand": "",
+  "sources": {
+    "claudeCredentialsPath": "~/.claude/.credentials.json",
+    "codexSessionsDir": "~/.codex/sessions"
+  },
+  "providers": [
+    {
+      "id": "deepseek",
+      "label": "DeepSeek",
+      "api_key": "",
+      "url": "https://api.deepseek.com/user/balance",
+      "auth_style": "bearer",
+      "extract": "balance_infos[0].total_balance",
+      "unit": "USD",
+      "enabled": true
+    },
+    {
+      "id": "openrouter",
+      "label": "OpenRouter",
+      "api_key": "",
+      "url": "https://openrouter.ai/api/v1/credits",
+      "auth_style": "bearer",
+      "extract": "data.total_credits",
+      "unit": "USD",
+      "enabled": true
+    },
+    {
+      "id": "minimax",
+      "label": "MiniMax",
+      "api_key": "",
+      "url": "https://www.minimax.io/v1/token_plan/remains",
+      "auth_style": "bearer",
+      "extract": "model_remains[0].remain",
+      "unit": "tokens",
+      "enabled": true
+    }
+  ]
+}

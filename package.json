@@ -1,0 +1,25 @@
+{
+  "name": "claude-codex-usage-dashboard",
+  "version": "0.4.1",
+  "description": "A local Windows and macOS dashboard for Claude Code and Codex usage limits.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test",
+    "setup:claude": "node setup-statusline.js",
+    "setup:claude:fanout": "node setup-statusline.js --fanout"
+  },
+  "keywords": [
+    "claude",
+    "codex",
+    "usage-dashboard",
+    "windows",
+    "macos",
+    "statusline"
+  ],
+  "author": "",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
+}
