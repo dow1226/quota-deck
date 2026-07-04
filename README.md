@@ -91,12 +91,62 @@ API key（每列附 TEST 鈕即時驗證）、主題配色 — 存在本地 `con
 | `CLAUDE_USAGE_API` | Anthropic OAuth usage 端點 | 一般不用改 |
 | `CLAUDE_API_CACHE_MS` | `90000` | usage API 快取毫秒（端點有限流，勿低於 60000） |
 | `DISPLAY_MODE` | `remaining` | `remaining` 剩餘 / `used` 已用 |
+| `CODEX_BIN` | `codex` | codex 執行檔；systemd/cron 下請填**絕對路徑**（非互動 PATH 通常沒有 `~/.local/bin`） |
+| `CODEX_APPSERVER_POLL_MS` | `180000` | app-server 探測間隔（3 分鐘） |
+| `CODEX_APPSERVER_TIMEOUT_MS` | `10000` | 單次探測逾時，超時強殺子進程 |
+| `CODEX_APPSERVER_DISABLED` | — | 設 `1` 關閉探測，退回純讀 session 檔的舊行為 |
 
 ## 開機自動啟動
 
 - **Windows:** `install-autostart.bat`
 - **macOS:** `install-autostart-macos.sh`
-- **Linux:** systemd user unit（`node server.js` 包成 service 即可）
+- **Linux:** systemd user unit（見下節，headless 部署同款）
+
+## 跑在 server / 小機器上（headless 部署）
+
+這個 dashboard 是**自給自足**的追蹤者：兩側資料源都是主動的（Claude 走帳號級
+OAuth usage API 並自己續 token；Codex 每隔幾分鐘用 `codex app-server` 問一次
+帳號級 rate limit，不跑模型、不耗額度）。部署機器**不需要**有人在上面跑
+Claude Code / Codex session——你在任何機器上用掉的額度，這裡都看得到。
+樹莓派等常開小機器是理想宿主。
+
+部署步驟：
+
+1. 裝 Node ≥18、Claude Code CLI、Codex CLI。
+2. 各登入一次當種子：`claude`（進去再退出即可）與 `codex login`。
+   之後 token 續期由 dashboard / codex 自己維持。
+3. `node server.js`，或包成 systemd user unit：
+
+```ini
+# ~/.config/systemd/user/claude-codex-usage-dashboard.service
+[Unit]
+Description=Claude/Codex Usage Dashboard
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/claude-codex-usage-dashboard
+Environment=HOST=0.0.0.0
+Environment=PORT=8794
+# 非互動環境 PATH 沒有 ~/.local/bin — codex 用絕對路徑
+Environment=CODEX_BIN=%h/.local/bin/codex
+ExecStart=/usr/bin/node %h/claude-codex-usage-dashboard/server.js
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user enable --now claude-codex-usage-dashboard
+loginctl enable-linger $USER   # 讓 user unit 不用登入也跑
+```
+
+**多機注意**：額度是帳號級的，一台部署機就涵蓋全部機器的用量。若要在多台
+機器各跑一份 dashboard，**每台自己 login**，不要複製 credentials 檔——refresh
+token 是輪替制，兩台共用同一條鏈會互相把對方的 token 作廢（症狀就是
+`OAuth refresh failed HTTP 400`）。
 
 ## Roadmap
 

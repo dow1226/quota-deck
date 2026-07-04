@@ -4,6 +4,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { spawn } = require('child_process');
 const { clearProviderCache, configuredProviders, fetchProviderBalances, getProviderBalances, providerTemplates } = require('./provider-balances');
 
 const HOST = process.env.HOST || '0.0.0.0';
@@ -29,13 +30,27 @@ const CLAUDE_USAGE_API = process.env.CLAUDE_USAGE_API
   || 'https://api.anthropic.com/api/oauth/usage';
 const CLAUDE_TOKEN_API = process.env.CLAUDE_TOKEN_API
   || 'https://platform.claude.com/v1/oauth/token';
+// Claude Code's own public OAuth client id. The token endpoint rejects
+// unknown client ids with 400 "Client not found", so this must match the
+// client that issued the refresh token in the credentials file.
 const CLAUDE_OAUTH_CLIENT_ID = process.env.CLAUDE_OAUTH_CLIENT_ID
-  || '3ab19d7e-9f35-45c2-926e-75e271cc60b3';
+  || '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
 const CLAUDE_API_CACHE_MS = envNumber('CLAUDE_API_CACHE_MS', 60000);
 const CLAUDE_USAGE_STALE_MS = envNumber('CLAUDE_USAGE_STALE_MS', 5 * 60000);
 const CODEX_SESSIONS = process.env.CODEX_SESSIONS_DIR
   || path.join(os.homedir(), '.codex', 'sessions');
 const CODEX_USAGE_STALE_MS = envNumber('CODEX_USAGE_STALE_MS', 5 * 60000);
+// `codex app-server` probe: an active account-level rate-limit source that
+// works even when Codex never runs on this host. CODEX_BIN should be an
+// absolute path under systemd/cron (non-interactive PATH lacks ~/.local/bin).
+const CODEX_BIN = process.env.CODEX_BIN || 'codex';
+const CODEX_APPSERVER_DISABLED = process.env.CODEX_APPSERVER_DISABLED === '1';
+const CODEX_APPSERVER_POLL_MS = envNumber('CODEX_APPSERVER_POLL_MS', 3 * 60000);
+const CODEX_APPSERVER_TIMEOUT_MS = envNumber('CODEX_APPSERVER_TIMEOUT_MS', 10000);
+const CODEX_LAST_GOOD_MAX_MS = envNumber('CODEX_LAST_GOOD_MAX_MS', 60 * 60000);
+const PKG_VERSION = (() => {
+  try { return require('./package.json').version || '0.0.0'; } catch (error) { return '0.0.0'; }
+})();
 const CLAUDE_PROJECTS = process.env.CLAUDE_PROJECTS_DIR
   || path.join(os.homedir(), '.claude', 'projects');
 const CODEX_SESSION_INDEX = process.env.CODEX_SESSION_INDEX
@@ -555,6 +570,55 @@ async function refreshClaudeAccessToken(refreshToken, fetchImpl) {
   };
 }
 
+function readClaudeOAuth(credentialsPath) {
+  const credentials = readJson(credentialsPath);
+  const oauth = credentials && credentials.claudeAiOauth;
+  return oauth && typeof oauth === 'object' && !Array.isArray(oauth) ? oauth : null;
+}
+
+// The credentials file is shared with Claude Code, which rotates the refresh
+// token on its own schedule. Always refresh from the freshest on-disk state,
+// and after a failure re-read once more: a rotation that landed while we were
+// refreshing looks identical to a dead token until we look at the file again.
+async function refreshClaudeOAuthWithReread(credentialsPath, fetchImpl, now = Date.now()) {
+  const oauth = readClaudeOAuth(credentialsPath) || {};
+  if (typeof oauth.accessToken === 'string' && oauth.accessToken
+      && typeof oauth.expiresAt === 'number' && oauth.expiresAt > now) {
+    return { token: oauth.accessToken, expiresAt: oauth.expiresAt, tokenSource: 'stored-token', error: '' };
+  }
+
+  let refreshed = null;
+  try {
+    refreshed = await refreshClaudeAccessToken(oauth.refreshToken, fetchImpl);
+  } catch (error) {
+    return { token: '', error: 'OAuth refresh unavailable' };
+  }
+  if (!refreshed.token) {
+    const reread = readClaudeOAuth(credentialsPath) || {};
+    if (typeof reread.accessToken === 'string' && reread.accessToken
+        && typeof reread.expiresAt === 'number' && reread.expiresAt > now) {
+      return { token: reread.accessToken, expiresAt: reread.expiresAt, tokenSource: 'stored-token', error: '' };
+    }
+    if (typeof reread.refreshToken === 'string' && reread.refreshToken
+        && reread.refreshToken !== oauth.refreshToken) {
+      try {
+        refreshed = await refreshClaudeAccessToken(reread.refreshToken, fetchImpl);
+      } catch (error) {
+        return { token: '', error: 'OAuth refresh unavailable' };
+      }
+    }
+  }
+  if (!refreshed.token) {
+    return { token: '', error: refreshed.error || 'OAuth token expired' };
+  }
+  try {
+    persistClaudeOAuthRefresh(credentialsPath, refreshed);
+  } catch (error) {
+    return { token: '', error: 'OAuth refresh persistence failed' };
+  }
+  return { token: refreshed.token, expiresAt: refreshed.expiresAt, tokenSource: 'refreshed-token', error: '' };
+}
+
 // The statusLine cache only updates during interactive Claude Code sessions,
 // so headless/SDK usage never refreshes it. Prefer the live OAuth usage API
 // (same account-wide numbers Claude Code shows in /usage) and fall back to
@@ -575,23 +639,13 @@ async function fetchClaudeUsageFromApi() {
     return { data: null, error: 'missing OAuth token' };
   }
   if (tokenExpiresAt && tokenExpiresAt <= Date.now()) {
-    let refreshed = null;
-    try {
-      refreshed = await refreshClaudeAccessToken(oauth && oauth.refreshToken, fetchImpl);
-    } catch (error) {
-      return { data: null, error: 'OAuth refresh unavailable' };
+    const refreshedAuth = await refreshClaudeOAuthWithReread(credentialsPath, fetchImpl);
+    if (!refreshedAuth.token) {
+      return { data: null, error: refreshedAuth.error };
     }
-    if (!refreshed.token) {
-      return { data: null, error: refreshed.error || 'OAuth token expired' };
-    }
-    token = refreshed.token;
-    tokenExpiresAt = refreshed.expiresAt;
-    tokenSource = 'refreshed-token';
-    try {
-      persistClaudeOAuthRefresh(credentialsPath, refreshed);
-    } catch (error) {
-      return { data: null, error: 'OAuth refresh persistence failed' };
-    }
+    token = refreshedAuth.token;
+    tokenExpiresAt = refreshedAuth.expiresAt;
+    tokenSource = refreshedAuth.tokenSource;
   }
 
   const controller = new AbortController();
@@ -749,10 +803,117 @@ function readCodexUsage(nowMs = Date.now()) {
   };
 }
 
-let codexCache = { fetchedAt: 0, data: null };
+function normalizeAppServerWindow(windowData) {
+  if (!windowData || typeof windowData.usedPercent !== 'number') return null;
+  return {
+    used: windowData.usedPercent,
+    resetAt: typeof windowData.resetsAt === 'number' ? windowData.resetsAt * 1000 : null,
+  };
+}
 
-function getCodexUsage() {
+function parseAppServerRateLimits(result, nowMs = Date.now()) {
+  const rateLimits = result && result.rateLimits;
+  const five = normalizeAppServerWindow(rateLimits && rateLimits.primary);
+  const seven = normalizeAppServerWindow(rateLimits && rateLimits.secondary);
+  if (!five && !seven) return null;
+  return { fetchedAt: nowMs, five, seven };
+}
+
+// Ask `codex app-server` for the account-level rate limits: a pure metadata
+// read (no model call, no quota) answered fresh by the backend, so it stays
+// accurate even when Codex only runs on other machines. Protocol: JSONL over
+// stdio with an initialize/initialized handshake (jsonrpc field omitted).
+function fetchCodexRateLimitsFromAppServer() {
+  return new Promise((resolve) => {
+    let child = null;
+    try {
+      child = spawn(CODEX_BIN, ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'] });
+    } catch (error) {
+      resolve({ data: null, error: 'app-server spawn failed' });
+      return;
+    }
+    let buffer = '';
+    let settled = false;
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { child.kill('SIGKILL'); } catch (error) {}
+      resolve(outcome);
+    };
+    const timer = setTimeout(
+      () => finish({ data: null, error: 'app-server timed out' }),
+      CODEX_APPSERVER_TIMEOUT_MS,
+    );
+    child.on('error', () => finish({ data: null, error: 'app-server unavailable' }));
+    child.on('exit', () => finish({ data: null, error: 'app-server exited early' }));
+    child.stdin.on('error', () => {});
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      buffer += chunk;
+      let newlineIndex = buffer.indexOf('\n');
+      while (newlineIndex !== -1) {
+        const line = buffer.slice(0, newlineIndex);
+        buffer = buffer.slice(newlineIndex + 1);
+        const message = parseJsonLine(line);
+        if (message && message.id === 1) {
+          const data = message.result ? parseAppServerRateLimits(message.result) : null;
+          finish(data ? { data, error: '' } : { data: null, error: 'app-server response missing rate limits' });
+          return;
+        }
+        newlineIndex = buffer.indexOf('\n');
+      }
+    });
+    try {
+      child.stdin.write(
+        JSON.stringify({ method: 'initialize', id: 0, params: { clientInfo: { name: 'claude_codex_usage_dashboard', title: 'Usage Dashboard', version: PKG_VERSION } } }) + '\n'
+        + JSON.stringify({ method: 'initialized', params: {} }) + '\n'
+        + JSON.stringify({ method: 'account/rateLimits/read', id: 1 }) + '\n',
+      );
+    } catch (error) {
+      finish({ data: null, error: 'app-server write failed' });
+    }
+  });
+}
+
+let codexCache = { fetchedAt: 0, data: null };
+let codexAppServerCache = { attemptedAt: 0, data: null, error: '', failures: 0 };
+let codexAppServerLastGood = { data: null, fetchedAt: 0 };
+
+function codexAppServerBackoffMs(failures) {
+  if (failures <= 0) return CODEX_APPSERVER_POLL_MS;
+  return Math.min(CODEX_APPSERVER_POLL_MS * (3 ** failures), 15 * 60000);
+}
+
+async function getCodexUsage() {
   const now = Date.now();
+  if (!CODEX_APPSERVER_DISABLED) {
+    if (now - codexAppServerCache.attemptedAt >= codexAppServerBackoffMs(codexAppServerCache.failures)) {
+      // Claim the slot synchronously so concurrent requests never stack probes.
+      codexAppServerCache = { ...codexAppServerCache, attemptedAt: now };
+      const result = await fetchCodexRateLimitsFromAppServer();
+      const failures = result.data ? 0 : codexAppServerCache.failures + 1;
+      codexAppServerCache = { attemptedAt: now, data: result.data, error: result.error || '', failures };
+      if (result.data) codexAppServerLastGood = { data: result.data, fetchedAt: now };
+    }
+    if (codexAppServerCache.data) {
+      // A snapshot younger than one poll interval is by definition current.
+      const staleMs = Math.max(CODEX_USAGE_STALE_MS, CODEX_APPSERVER_POLL_MS + 60000);
+      return annotateUsageSnapshot(codexAppServerCache.data, 'codex-app-server', staleMs, now);
+    }
+    if (codexAppServerLastGood.data && now - codexAppServerLastGood.fetchedAt <= CODEX_LAST_GOOD_MAX_MS) {
+      return annotateUsageSnapshot(
+        { ...codexAppServerLastGood.data },
+        'codex-app-server-last-good',
+        CODEX_USAGE_STALE_MS,
+        now,
+        codexAppServerCache.error || 'app-server unavailable',
+      );
+    }
+  }
+
+  // Fall back to the passive session-file scan (only sees Codex runs on this
+  // host, but better than nothing when the app-server probe is unavailable).
   if (codexCache.data && now - codexCache.fetchedAt < 8000) {
     return codexCache.data;
   }
@@ -1270,7 +1431,7 @@ function koboCard(name, usage, mode) {
 async function koboPageHtml(requestUrl) {
   const mode = getDisplayMode(requestUrl);
   const claude = await getClaudeUsage();
-  const codex = getCodexUsage();
+  const codex = await getCodexUsage();
   const generatedAt = new Date().toLocaleString('en-US', { hour12: false });
 
   return `<!doctype html>
@@ -3205,7 +3366,7 @@ const server = http.createServer(async (request, response) => {
       response.end(JSON.stringify({
         displayMode: DISPLAY_MODE,
         claude: await getClaudeUsage(),
-        codex: getCodexUsage(),
+        codex: await getCodexUsage(),
       }));
       return;
     }
@@ -3287,7 +3448,7 @@ const server = http.createServer(async (request, response) => {
     });
     let initialUsage = null;
     try {
-      initialUsage = { displayMode: DISPLAY_MODE, claude: await getClaudeUsage(), codex: getCodexUsage() };
+      initialUsage = { displayMode: DISPLAY_MODE, claude: await getClaudeUsage(), codex: await getCodexUsage() };
     } catch (error) { /* skeleton fallback */ }
     response.end(pageHtml(initialUsage));
   } catch (error) {
@@ -3316,7 +3477,11 @@ module.exports = {
     getClaudeUsage,
     readClaudeUsage,
     readCodexUsage,
+    getCodexUsage,
     refreshClaudeAccessToken,
+    refreshClaudeOAuthWithReread,
+    fetchCodexRateLimitsFromAppServer,
+    parseAppServerRateLimits,
     annotateUsageSnapshot,
     maskUrlCredentials,
     mergeMaskedUrl,

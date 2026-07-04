@@ -1,5 +1,9 @@
 'use strict';
 
+// Keep the codex app-server probe off for this suite: these tests exercise
+// the file-based paths and must not spawn a real `codex` binary.
+process.env.CODEX_APPSERVER_DISABLED = '1';
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
