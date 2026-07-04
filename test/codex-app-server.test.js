@@ -7,6 +7,14 @@ const os = require('node:os');
 const path = require('node:path');
 
 function loadServer(env) {
+  // Every load gets an isolated last-good cache unless the test overrides it:
+  // the default path is the repo root, which tests must never touch.
+  if (!('CLAUDE_LAST_GOOD_CACHE' in env)) {
+    env = {
+      ...env,
+      CLAUDE_LAST_GOOD_CACHE: path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'lastgood-')), 'last-good.json'),
+    };
+  }
   const keys = Object.keys(env);
   const previous = {};
   for (const key of keys) {

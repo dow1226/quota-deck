@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Usage Details</title>
+<link rel="stylesheet" href="/assets/details.css">
+<script src="/assets/theme-boot.js"></script>
+</head>
+<body>
+<main>
+  <div class="topbar">
+    <h1>AI Usage Details</h1>
+    <div class="topnav"><a href="/">Dashboard</a><a href="/settings">Settings</a><span class="stamp" id="stamp">Loading...</span></div>
+  </div>
+
+  <div class="grid">
+    <section class="panel">
+      <div class="metric-title">Claude Code</div>
+      <div class="metric-value" id="claude_tokens">--</div>
+      <div class="metric-sub" id="claude_sub">--</div>
+    </section>
+    <section class="panel">
+      <div class="metric-title">Codex</div>
+      <div class="metric-value" id="codex_tokens">--</div>
+      <div class="metric-sub" id="codex_sub">--</div>
+    </section>
+    <section class="panel">
+      <div class="metric-title">Hermes-likely Codex</div>
+      <div class="metric-value" id="hermes_tokens">--</div>
+      <div class="metric-sub" id="hermes_sub">--</div>
+    </section>
+    <section class="panel">
+      <div class="metric-title">Codex Limit Snapshot</div>
+      <div class="metric-value" id="limit_value">--</div>
+      <div class="metric-sub" id="limit_sub">--</div>
+    </section>
+  </div>
+
+  <section class="panel section">
+    <h2>Provider Balances</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th class="wide">Provider</th>
+            <th>Status</th>
+            <th>Balance</th>
+            <th>Detail</th>
+            <th>Source</th>
+            <th>Updated</th>
+          </tr>
+        </thead>
+        <tbody id="providers"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel section">
+    <h2>Claude by Model</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th class="wide">Model</th>
+            <th>Req</th>
+            <th>Input</th>
+            <th>Cache Write</th>
+            <th>Cache Read</th>
+            <th>Output</th>
+            <th>Est. API Cost</th>
+          </tr>
+        </thead>
+        <tbody id="claude_models"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel section">
+    <h2>Codex by Model</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th class="wide">Model</th>
+            <th>Turns</th>
+            <th>Input</th>
+            <th>Cached</th>
+            <th>Output</th>
+            <th>Reasoning</th>
+            <th>Est. API Cost</th>
+          </tr>
+        </thead>
+        <tbody id="codex_models"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel section">
+    <h2>Recent Codex Sessions</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th class="wide">Session</th>
+            <th>Model</th>
+            <th>CWD</th>
+            <th>Turns</th>
+            <th>Input</th>
+            <th>Cached</th>
+            <th>Output</th>
+            <th>Est. API Cost</th>
+          </tr>
+        </thead>
+        <tbody id="codex_sessions"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<script src="/assets/details.js"></script>
+</body>
+</html>

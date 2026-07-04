@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#080B12">
+<title>Claude / Codex Usage Dashboard</title>
+<link rel="stylesheet" href="/assets/main.css">
+<script src="/assets/theme-boot.js"></script>
+</head>
+<body>
+<main class="cards">
+  <section class="card" aria-label="Claude usage">
+    <div class="head">
+      <div class="brand claude">Claude</div>
+      <div class="freshness" id="fresh_claude">
+        <div class="age" id="age_claude">No data</div>
+        <div class="source" id="source_claude">Standby</div>
+      </div>
+    </div>
+    <div class="mode">Remaining</div>
+    <div class="metrics">
+      <div class="metric">
+        <div class="label">5 hours</div>
+        <div class="numrow">
+          <div class="big"><span id="num_claude_five">--</span><span class="percent" id="pct_claude_five"></span></div>
+          <div class="reset" id="reset_claude_five"></div>
+        </div>
+        <div class="bar"><i id="bar_claude_five"></i></div>
+      </div>
+      <div class="metric">
+        <div class="label">Weekly</div>
+        <div class="numrow">
+          <div class="big"><span id="num_claude_seven">--</span><span class="percent" id="pct_claude_seven"></span></div>
+          <div class="reset" id="reset_claude_seven"></div>
+        </div>
+        <div class="bar"><i id="bar_claude_seven"></i></div>
+      </div>
+    </div>
+  </section>
+  <section class="card" aria-label="Codex usage">
+    <div class="head">
+      <div class="brand codex">Codex</div>
+      <div class="freshness" id="fresh_codex">
+        <div class="age" id="age_codex">No data</div>
+        <div class="source" id="source_codex">Standby</div>
+      </div>
+    </div>
+    <div class="mode">Remaining</div>
+    <div class="metrics">
+      <div class="metric">
+        <div class="label">5 hours</div>
+        <div class="numrow">
+          <div class="big"><span id="num_codex_five">--</span><span class="percent" id="pct_codex_five"></span></div>
+          <div class="reset" id="reset_codex_five"></div>
+        </div>
+        <div class="bar"><i id="bar_codex_five"></i></div>
+      </div>
+      <div class="metric">
+        <div class="label">Weekly</div>
+        <div class="numrow">
+          <div class="big"><span id="num_codex_seven">--</span><span class="percent" id="pct_codex_seven"></span></div>
+          <div class="reset" id="reset_codex_seven"></div>
+        </div>
+        <div class="bar"><i id="bar_codex_seven"></i></div>
+      </div>
+    </div>
+  </section>
+</main>
+<footer class="providers" aria-label="Provider balances">
+  <div class="provider-head">
+    <div><span class="provider-title">其他訂閱額度剩餘</span> <span id="provider_summary">Loading provider balances...</span></div>
+  <nav class="provider-links" aria-label="Dashboard links">
+    <a href="/settings">&#9881; SETTINGS</a>
+    <a href="/details">DETAILS</a>
+  </nav>
+  </div>
+  <div class="provider-grid" id="provider_cards"></div>
+</footer>
+<!--BOOT_STATE-->
+<script src="/assets/main.js"></script>
+</body>
+</html>

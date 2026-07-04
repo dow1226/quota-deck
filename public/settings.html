@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Usage Settings</title>
+<link rel="stylesheet" href="/assets/settings.css">
+<script src="/assets/theme-boot.js"></script>
+</head>
+<body>
+<main>
+  <div class="topbar">
+    <h1>Settings</h1>
+    <div class="toplinks"><a href="/" aria-label="Back to dashboard">Dashboard</a><a href="/details">Details</a></div>
+  </div>
+  <form id="settings_form">
+    <div class="grid">
+      <section class="panel">
+        <h2>Data Sources</h2>
+        <div class="row">
+          <label for="claude_path">Claude credentials</label>
+          <input id="claude_path" name="claudeCredentialsPath" autocomplete="off">
+          <button type="button" data-test="claude">Test</button>
+        </div>
+        <div class="row">
+          <label for="codex_dir">Codex sessions</label>
+          <input id="codex_dir" name="codexSessionsDir" autocomplete="off">
+          <button type="button" data-test="codex">Test</button>
+        </div>
+      </section>
+      <section class="panel">
+        <h2>Theme</h2>
+        <div class="row">
+          <label for="theme_preset">Preset</label>
+          <select id="theme_preset" name="themePreset">
+            <option value="cyberpunk">Cyberpunk</option>
+            <option value="aurora">Aurora</option>
+            <option value="graphite">Graphite</option>
+            <option value="volt">Volt</option>
+          </select>
+          <button type="button" id="theme_reset">Reset</button>
+        </div>
+        <div class="row">
+          <label for="accent_primary">Primary accent</label>
+          <input id="accent_primary" data-hex name="accentPrimary" type="color"><span class="color-hex"></span>
+        </div>
+        <div class="row">
+          <label for="accent_secondary">Secondary accent</label>
+          <input id="accent_secondary" data-hex name="accentSecondary" type="color"><span class="color-hex"></span>
+        </div>
+        <div class="row">
+          <label for="bg_base">Background</label>
+          <input id="bg_base" data-hex name="bgBase" type="color"><span class="color-hex"></span>
+        </div>
+        <div class="row">
+          <label for="panel_base">Panels</label>
+          <input id="panel_base" data-hex name="panelBase" type="color"><span class="color-hex"></span>
+    
+      </section>
+      <section class="panel wide">
+        <h2>Balance Providers</h2>
+        <div id="provider_list" class="provider-list"></div>
+        <div class="provider-actions">
+          <select id="provider_template" aria-label="Provider template"></select>
+          <button type="button" id="add_provider">ADD PROVIDER</button>
+        </div>
+      </section>
+    </div>
+    <div class="actions">
+      <button type="submit" class="primary">Save</button>
+    </div>
+    <div id="status" class="status"></div>
+  </form>
+</main>
+<script src="/assets/settings.js"></script>
+</body>
+</html>

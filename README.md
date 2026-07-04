@@ -56,8 +56,8 @@ Claude Code 的 statusline 快取**只在互動 session 時更新** — 你用�
 - **Codex 額度** — 最新 rate-limits 快照 + 資料齡標示
 - **自訂 Provider 餘額卡** — 內建 DeepSeek / OpenRouter / MiniMax 模板；Custom 模式接任何餘額 API（URL + `bearer`/`header:<n>`/`query:<n>` 認證 + `data.balance` 式取值路徑），單卡失敗不連坐
 - **Cyberpunk 主題** — preset + 自訂強調色/底色，即選即預覽
-- **電子紙模式（實驗性）** — `/kobo` 高對比純色頁面，為電子書閱讀器設計 — **尚未在實機驗證**，我們自己的閱讀器還沒拿來測；能動的話歡迎回報
-- **零依賴、零外連** — 單檔 Node.js server，無 npm 套件、無 CDN；secrets 不離開你的機器
+- **電子紙模式（實驗性・未測試）** — `/kobo` 高對比純色頁面，為電子書閱讀器設計。**從沒在任何實機上測過，效果未知** — 我們自己的閱讀器還沒拿來試；它可能很好、也可能根本不能看。能動/不能動都歡迎回報
+- **零依賴、零外連** — 純 Node.js，無 npm 套件、無 build step、無 CDN；secrets 不離開你的機器
 
 ## 快速開始
 
@@ -74,6 +74,23 @@ node server.js
 其餘全部在 `http://localhost:8794/settings` 設定：資料來源路徑、provider
 API key（每列附 TEST 鈕即時驗證）、主題配色 — 存在本地 `config.json`
 （已在 `.gitignore`，永遠不會進版控）。
+
+## 專案結構（前後端分離）
+
+```
+server.js          後端：API、OAuth token 生命週期、codex app-server 探測、
+                   靜態檔服務、/kobo 頁（見下）
+public/            前端：純靜態檔，無 build step，直接改直接生效
+  index.html       主頁殼；server 以 <!--BOOT_STATE--> 注入一行首屏資料（SSR 不閃）
+  details.html
+  settings.html
+  assets/          各頁 css / js + 三頁共用的 theme-boot.js
+test/              node --test，零依賴
+```
+
+唯一例外：`/kobo` 電子紙頁**刻意**留在伺服器端渲染 — 它的目標裝置是不跑
+JS 的電子書瀏覽器（`<meta refresh>` 整頁重刷），靜態殼 + client fetch 對它
+反而是退化。
 
 ## 安全注意
 
@@ -95,6 +112,8 @@ API key（每列附 TEST 鈕即時驗證）、主題配色 — 存在本地 `con
 | `CODEX_APPSERVER_POLL_MS` | `180000` | app-server 探測間隔（3 分鐘） |
 | `CODEX_APPSERVER_TIMEOUT_MS` | `10000` | 單次探測逾時，超時強殺子進程 |
 | `CODEX_APPSERVER_DISABLED` | — | 設 `1` 關閉探測，退回純讀 session 檔的舊行為 |
+| `CLAUDE_LAST_GOOD_MAX_MS` | `21600000` | 上游故障（如 429 窗口）時，最後一筆好資料可頂用多久（6h，帶年齡標示） |
+| `CLAUDE_FALLBACK_MAX_MS` / `CODEX_FALLBACK_MAX_MS` | `21600000` | fallback 資料超齡就**藏數字**只留原因 — 兩天前的「77%」比「沒資料」更會騙人 |
 
 ## 開機自動啟動
 

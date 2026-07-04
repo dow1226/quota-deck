@@ -37,9 +37,13 @@ const CLAUDE_OAUTH_CLIENT_ID = process.env.CLAUDE_OAUTH_CLIENT_ID
   || '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
 const CLAUDE_API_CACHE_MS = envNumber('CLAUDE_API_CACHE_MS', 60000);
 const CLAUDE_USAGE_STALE_MS = envNumber('CLAUDE_USAGE_STALE_MS', 5 * 60000);
+// Fallback data older than this is hidden entirely: a 5h window from two days
+// ago reads as a confident wrong number, which is worse than "no data".
+const CLAUDE_FALLBACK_MAX_MS = envNumber('CLAUDE_FALLBACK_MAX_MS', 6 * 3600000);
 const CODEX_SESSIONS = process.env.CODEX_SESSIONS_DIR
   || path.join(os.homedir(), '.codex', 'sessions');
 const CODEX_USAGE_STALE_MS = envNumber('CODEX_USAGE_STALE_MS', 5 * 60000);
+const CODEX_FALLBACK_MAX_MS = envNumber('CODEX_FALLBACK_MAX_MS', 6 * 3600000);
 // `codex app-server` probe: an active account-level rate-limit source that
 // works even when Codex never runs on this host. CODEX_BIN should be an
 // absolute path under systemd/cron (non-interactive PATH lacks ~/.local/bin).
@@ -489,8 +493,22 @@ function readClaudeUsage(now = Date.now(), forcedReason = '') {
     );
   }
 
+  const fetchedAt = data.fetchedAt || null;
+  if (!fetchedAt || now - fetchedAt > CLAUDE_FALLBACK_MAX_MS) {
+    const ageNote = fetchedAt
+      ? 'statusline cache ' + Math.round((now - fetchedAt) / 3600000) + 'h old, numbers hidden'
+      : 'statusline cache has no timestamp';
+    return annotateUsageSnapshot(
+      { fetchedAt, five: null, seven: null },
+      'claude-statusline-cache',
+      CLAUDE_USAGE_STALE_MS,
+      now,
+      (forcedReason ? forcedReason + ' · ' : '') + ageNote,
+    );
+  }
+
   return annotateUsageSnapshot({
-    fetchedAt: data.fetchedAt || null,
+    fetchedAt,
     five: normalizeClaudeWindow(data.rate_limits.five_hour),
     seven: normalizeClaudeWindow(data.rate_limits.seven_day),
   }, 'claude-statusline-cache', CLAUDE_USAGE_STALE_MS, now, forcedReason);
@@ -660,7 +678,14 @@ async function fetchClaudeUsageFromApi() {
       signal: controller.signal,
     });
     if (!response.ok) {
-      return { data: null, error: 'usage API failed HTTP ' + response.status };
+      const retryAfterSeconds = Number(response.headers && typeof response.headers.get === 'function'
+        ? response.headers.get('retry-after')
+        : 0);
+      return {
+        data: null,
+        error: 'usage API failed HTTP ' + response.status,
+        retryAfterMs: Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0 ? retryAfterSeconds * 1000 : 0,
+      };
     }
     const body = await response.json();
     const five = normalizeClaudeApiWindow(body && body.five_hour);
@@ -695,8 +720,29 @@ let claudeApiCache = { attemptedAt: 0, data: null, error: '', failures: 0 };
 // and shared with Claude Code's own polling, so transient 429s are normal —
 // a recent last-good snapshot is far closer to the truth than the statusline
 // cache file (often hours/days old).
+// The last good API snapshot also lives on disk so a restart during a 429
+// window resumes from recent numbers instead of the ancient statusline cache.
+const CLAUDE_LAST_GOOD_CACHE = process.env.CLAUDE_LAST_GOOD_CACHE
+  || path.join(__dirname, 'last-good.json');
+// 429 windows on the shared usage endpoint can outlast an hour; a last-good
+// snapshot with an honest age label beats regressing to ancient fallbacks.
+const CLAUDE_LAST_GOOD_MAX_MS = envNumber('CLAUDE_LAST_GOOD_MAX_MS', 6 * 3600000);
+
 let claudeLastGoodApi = { data: null, fetchedAt: 0 };
-const CLAUDE_LAST_GOOD_MAX_MS = envNumber('CLAUDE_LAST_GOOD_MAX_MS', 60 * 60000);
+(function restoreClaudeLastGood() {
+  const saved = readJson(CLAUDE_LAST_GOOD_CACHE);
+  const entry = saved && saved.claude;
+  if (entry && entry.data && typeof entry.fetchedAt === 'number'
+      && Date.now() - entry.fetchedAt <= CLAUDE_LAST_GOOD_MAX_MS) {
+    claudeLastGoodApi = { data: entry.data, fetchedAt: entry.fetchedAt };
+  }
+}());
+
+function persistClaudeLastGood() {
+  try {
+    writeJsonAtomic0600(CLAUDE_LAST_GOOD_CACHE, { claude: claudeLastGoodApi });
+  } catch (error) { /* cache only — never let persistence break serving */ }
+}
 
 function claudeBackoffMs(failures) {
   if (failures <= 0) return CLAUDE_API_CACHE_MS;
@@ -705,24 +751,42 @@ function claudeBackoffMs(failures) {
 
 async function getClaudeUsage() {
   const now = Date.now();
-  if (now - claudeApiCache.attemptedAt >= claudeBackoffMs(claudeApiCache.failures)) {
+  // Honour an explicit Retry-After from the rate-limited usage endpoint;
+  // otherwise fall back to the exponential backoff.
+  const waitMs = Math.max(claudeBackoffMs(claudeApiCache.failures), claudeApiCache.retryAfterMs || 0);
+  if (now - claudeApiCache.attemptedAt >= waitMs) {
     const result = await fetchClaudeUsageFromApi();
     const failures = result.data ? 0 : claudeApiCache.failures + 1;
-    claudeApiCache = { attemptedAt: now, data: result.data, error: result.error || '', failures };
-    if (result.data) claudeLastGoodApi = { data: result.data, fetchedAt: now };
+    claudeApiCache = {
+      attemptedAt: now,
+      data: result.data,
+      error: result.error || '',
+      failures,
+      retryAfterMs: result.retryAfterMs || 0,
+    };
+    if (result.data) {
+      claudeLastGoodApi = { data: result.data, fetchedAt: now };
+      persistClaudeLastGood();
+    }
   }
   if (claudeApiCache.data) return claudeApiCache.data;
 
   // API currently unavailable: prefer the last good API snapshot while it is
-  // recent enough, annotated honestly with its age and the current error.
+  // recent enough. Age is the only thing that makes it stale — transient
+  // upstream errors (429 bursts are routine on this shared, rate-limited
+  // endpoint) must not red-flag numbers that are seconds old. Once the
+  // snapshot really is old, surface the upstream error next to the age.
   if (claudeLastGoodApi.data && now - claudeLastGoodApi.fetchedAt <= CLAUDE_LAST_GOOD_MAX_MS) {
-    return annotateUsageSnapshot(
+    const snapshot = annotateUsageSnapshot(
       { ...claudeLastGoodApi.data, source: 'oauth-api-last-good' },
       'oauth-api-last-good',
       CLAUDE_USAGE_STALE_MS,
       now,
-      claudeApiCache.error || 'live OAuth unavailable',
     );
+    if (snapshot.stale && claudeApiCache.error) {
+      snapshot.staleReason = snapshot.staleReason + ' · ' + claudeApiCache.error;
+    }
+    return snapshot;
   }
 
   // Fall back to the statusLine cache file when the API is unavailable.
@@ -789,6 +853,17 @@ function readCodexUsage(nowMs = Date.now()) {
       CODEX_USAGE_STALE_MS,
       nowMs,
       'no Codex rate limit snapshots'
+    );
+  }
+
+  if (nowMs - newest.timestamp > CODEX_FALLBACK_MAX_MS) {
+    const hours = Math.round((nowMs - newest.timestamp) / 3600000);
+    return annotateUsageSnapshot(
+      { fetchedAt: newest.timestamp, five: null, seven: null },
+      'codex-session-rate-limits',
+      CODEX_USAGE_STALE_MS,
+      nowMs,
+      'session snapshot ' + hours + 'h old, numbers hidden',
     );
   }
 
@@ -902,13 +977,18 @@ async function getCodexUsage() {
       return annotateUsageSnapshot(codexAppServerCache.data, 'codex-app-server', staleMs, now);
     }
     if (codexAppServerLastGood.data && now - codexAppServerLastGood.fetchedAt <= CODEX_LAST_GOOD_MAX_MS) {
-      return annotateUsageSnapshot(
+      // Same calibration as the Claude side: age decides staleness, the
+      // probe error only annotates an already-old snapshot.
+      const snapshot = annotateUsageSnapshot(
         { ...codexAppServerLastGood.data },
         'codex-app-server-last-good',
         CODEX_USAGE_STALE_MS,
         now,
-        codexAppServerCache.error || 'app-server unavailable',
       );
+      if (snapshot.stale && codexAppServerCache.error) {
+        snapshot.staleReason = snapshot.staleReason + ' · ' + codexAppServerCache.error;
+      }
+      return snapshot;
     }
   }
 
@@ -1236,6 +1316,7 @@ function getUsageDetails() {
   const data = {
     generatedAt: now,
     lookbackHours: DETAIL_LOOKBACK_HOURS,
+    alertPercent: ALERT_PERCENT,
     claude: readClaudeDetails(cutoffMs),
     codex: readCodexDetails(cutoffMs),
   };
@@ -1574,1775 +1655,40 @@ th {
 </html>`;
 }
 
-function themeBootScript() {
-  return `<script>
-(function () {
-  const KEY = 'usage-dashboard-theme';
-  const PRESETS = {
-    cyberpunk: { name: 'Cyberpunk', accentPrimary: '#57E7FF', accentSecondary: '#FF4FD8', bgBase: '#080B12', panelBase: '#0D1220', panelAlt: '#11182A' },
-    aurora: { name: 'Aurora', accentPrimary: '#7CFFCB', accentSecondary: '#D47BFF', bgBase: '#07100F', panelBase: '#10201E', panelAlt: '#172A28' },
-    graphite: { name: 'Graphite', accentPrimary: '#D9E6FF', accentSecondary: '#FFB8D9', bgBase: '#08090D', panelBase: '#151821', panelAlt: '#202431' },
-    volt: { name: 'Volt', accentPrimary: '#B7FF5A', accentSecondary: '#56D6FF', bgBase: '#090D11', panelBase: '#121B20', panelAlt: '#1A262C' }
-  };
-
-  function hexToRgb(hex) {
-    const clean = String(hex || '').replace('#', '');
-    if (!/^[0-9a-f]{6}$/i.test(clean)) return [87, 231, 255];
-    return [
-      parseInt(clean.slice(0, 2), 16),
-      parseInt(clean.slice(2, 4), 16),
-      parseInt(clean.slice(4, 6), 16)
-    ];
-  }
-
-  function rgba(hex, alpha) {
-    const rgb = hexToRgb(hex);
-    return 'rgba(' + rgb[0] + ', ' + rgb[1] + ', ' + rgb[2] + ', ' + alpha + ')';
-  }
-
-  function normalizeTheme(value) {
-    const stored = value && typeof value === 'object' ? value : {};
-    const presetName = PRESETS[stored.preset] ? stored.preset : 'cyberpunk';
-    const base = PRESETS[presetName];
-    const custom = stored.custom && typeof stored.custom === 'object' ? stored.custom : {};
-    return {
-      preset: presetName,
-      custom: {
-        accentPrimary: custom.accentPrimary || base.accentPrimary,
-        accentSecondary: custom.accentSecondary || base.accentSecondary,
-        bgBase: custom.bgBase || base.bgBase,
-        panelBase: custom.panelBase || base.panelBase,
-        panelAlt: custom.panelAlt || base.panelAlt
-      }
-    };
-  }
-
-  function readTheme() {
-    try {
-      return normalizeTheme(JSON.parse(localStorage.getItem(KEY) || 'null'));
-    } catch (error) {
-      return normalizeTheme(null);
-    }
-  }
-
-  function writeTheme(theme) {
-    const normalized = normalizeTheme(theme);
-    localStorage.setItem(KEY, JSON.stringify(normalized));
-    applyTheme(normalized);
-    return normalized;
-  }
-
-  function applyTheme(theme) {
-    const normalized = normalizeTheme(theme);
-    const c = normalized.custom;
-    const root = document.documentElement;
-    root.style.setProperty('--accent-primary', c.accentPrimary);
-    root.style.setProperty('--accent-secondary', c.accentSecondary);
-    root.style.setProperty('--bg-base', c.bgBase);
-    root.style.setProperty('--panel-base', c.panelBase);
-    root.style.setProperty('--panel-alt', c.panelAlt);
-    root.style.setProperty('--bg', c.bgBase);
-    root.style.setProperty('--panel', c.panelBase);
-    root.style.setProperty('--panel-2', c.panelAlt);
-    root.style.setProperty('--cyan', c.accentPrimary);
-    root.style.setProperty('--magenta', c.accentSecondary);
-    root.style.setProperty('--claude', c.accentPrimary);
-    root.style.setProperty('--codex', c.accentSecondary);
-    root.style.setProperty('--line', rgba(c.accentPrimary, 0.28));
-  }
-
-  window.DashboardTheme = { KEY, PRESETS, readTheme, writeTheme, applyTheme, normalizeTheme };
-  applyTheme(readTheme());
-}());
-</script>`;
-}
-
-function pageHtml(initialUsage = null) {
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
-<meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="theme-color" content="#080B12">
-<title>Claude / Codex Usage Dashboard</title>
-<style>
-:root {
-  --bg: #080B12;
-  --panel: #0D1220;
-  --panel-2: #11182A;
-  --text: #E8FBFF;
-  --muted: #7D92A8;
-  --faint: #4D6076;
-  --track: #152035;
-  --line: rgba(87, 231, 255, 0.28);
-  --cyan: #57E7FF;
-  --magenta: #FF4FD8;
-  --green: #61FFA8;
-  --alert: #FF5B78;
-  --claude: #57E7FF;
-  --codex: #FF4FD8;
-}
-* {
-  box-sizing: border-box;
-  margin: 0;
-  -webkit-tap-highlight-color: transparent;
-  user-select: none;
-}
-html,
-body {
-  width: 100%;
-  min-height: 100%;
-  background: var(--bg);
-  color: var(--text);
-  font-family: "Segoe UI", system-ui, -apple-system, "Noto Sans TC", "PingFang TC", sans-serif;
-}
-body {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: clamp(14px, 2.2vh, 24px);
-  padding: 4.2vh calc(env(safe-area-inset-right) + 4vw) calc(env(safe-area-inset-bottom) + 2.6vh) calc(env(safe-area-inset-left) + 4vw);
-  overflow: auto;
-  background:
-    linear-gradient(rgba(87, 231, 255, 0.045) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255, 79, 216, 0.04) 1px, transparent 1px),
-    radial-gradient(circle at 18% 12%, rgba(87, 231, 255, 0.18), transparent 26%),
-    radial-gradient(circle at 88% 18%, rgba(255, 79, 216, 0.13), transparent 24%),
-    var(--bg);
-  background-size: 42px 42px, 42px 42px, auto, auto, auto;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", "Noto Sans Mono CJK TC", monospace;
-}
-body::after {
-  content: "";
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  background: repeating-linear-gradient(0deg, rgba(255,255,255,0.025), rgba(255,255,255,0.025) 1px, transparent 1px, transparent 4px);
-  mix-blend-mode: screen;
-  opacity: 0.45;
-}
-.cards {
-  min-height: 0;
-  flex: 1;
-  display: flex;
-  gap: clamp(14px, 3vw, 34px);
-}
-.card {
-  position: relative;
-  min-width: 0;
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  background: linear-gradient(180deg, rgba(17, 24, 42, 0.96), rgba(9, 13, 24, 0.98));
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  box-shadow: 0 0 30px rgba(87, 231, 255, 0.10), inset 0 0 30px rgba(87, 231, 255, 0.035);
-  padding: clamp(20px, 3.6vmin, 42px) clamp(20px, 4.6vmin, 52px);
-  overflow: hidden;
-}
-.card::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-top: 2px solid rgba(87, 231, 255, 0.45);
-  pointer-events: none;
-}
-.card.stale {
-  border-color: rgba(255, 91, 120, 0.78);
-  box-shadow: 0 0 34px rgba(255, 91, 120, 0.22), inset 0 0 36px rgba(255, 91, 120, 0.06);
-}
-.head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  min-height: 74px;
-}
-.brand {
-  font-size: clamp(28px, 5.2vmin, 64px);
-  font-weight: 800;
-  line-height: 1;
-  letter-spacing: 0;
-  white-space: nowrap;
-  text-transform: uppercase;
-  text-shadow: 0 0 18px currentColor;
-}
-.brand.claude { color: var(--claude); }
-.brand.codex { color: var(--codex); }
-.freshness {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 6px;
-  max-width: 52%;
-}
-.age,
-.source {
-  color: var(--faint);
-  font-size: clamp(12px, 1.8vmin, 18px);
-  font-weight: 700;
-  line-height: 1.2;
-  text-transform: uppercase;
-}
-.age { white-space: nowrap; }
-.source {
-  color: var(--muted);
-  overflow-wrap: anywhere;
-  text-align: right;
-}
-.freshness.stale .age,
-.freshness.stale .source {
-  color: var(--alert);
-  text-shadow: 0 0 12px rgba(255, 91, 120, 0.72);
-}
-.mode {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  align-self: flex-start;
-  min-height: 28px;
-  padding: 5px 11px;
-  margin-top: 14px;
-  border: 1px solid rgba(87, 231, 255, 0.34);
-  border-radius: 6px;
-  color: var(--cyan);
-  font-size: clamp(12px, 1.7vmin, 17px);
-  font-weight: 800;
-  line-height: 1;
-  white-space: nowrap;
-  text-transform: uppercase;
-  box-shadow: inset 0 0 14px rgba(87, 231, 255, 0.07);
-}
-.metrics {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: clamp(22px, 4.2vh, 46px);
-}
-.label {
-  color: var(--muted);
-  font-size: clamp(18px, 3.4vmin, 38px);
-  font-weight: 800;
-  line-height: 1.1;
-  letter-spacing: 0;
-  text-transform: uppercase;
-}
-.numrow {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 18px;
-  margin-top: 0.8vh;
-}
-.big {
-  font-size: clamp(58px, 13vmin, 140px);
-  font-weight: 800;
-  line-height: 0.9;
-  letter-spacing: 0;
-  white-space: nowrap;
-  text-shadow: 0 0 18px currentColor;
-}
-.big .percent {
-  font-size: 0.42em;
-  font-weight: 600;
-  margin-left: 0.16em;
-}
-.reset {
-  color: var(--faint);
-  font-size: clamp(13px, 2.2vmin, 24px);
-  font-weight: 700;
-  line-height: 1.2;
-  padding-bottom: 1.5vh;
-  text-align: right;
-  white-space: nowrap;
-  text-transform: uppercase;
-}
-.bar {
-  height: clamp(10px, 1.7vmin, 18px);
-  background: var(--track);
-  border: 1px solid rgba(87, 231, 255, 0.18);
-  border-radius: 6px;
-  overflow: hidden;
-  margin-top: 1.6vh;
-  box-shadow: inset 0 0 16px rgba(0, 0, 0, 0.55);
-}
-.bar > i {
-  display: block;
-  width: 0;
-  height: 100%;
-  border-radius: 5px;
-  transition: width 0.7s ease, background 0.7s ease, box-shadow 0.7s ease;
-  box-shadow: 0 0 16px currentColor, 0 0 28px currentColor;
-}
-.providers {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.provider-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 14px;
-  color: var(--muted);
-  font-size: clamp(12px, 1.7vmin, 17px);
-  font-weight: 800;
-  line-height: 1.35;
-  text-transform: uppercase;
-}
-.provider-title {
-  color: var(--cyan);
-  font-weight: 800;
-  text-shadow: 0 0 12px rgba(87, 231, 255, 0.65);
-}
-.provider-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 12px;
-}
-.provider-card {
-  min-height: 96px;
-  border: 1px solid rgba(255, 79, 216, 0.25);
-  border-radius: 8px;
-  background: rgba(13, 18, 32, 0.86);
-  box-shadow: inset 0 0 20px rgba(255, 79, 216, 0.045);
-  padding: 14px;
-}
-.provider-card.warning,
-.provider-card.error,
-.provider-card.missing {
-  border-color: rgba(255, 91, 120, 0.62);
-}
-.provider-name {
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 800;
-  text-transform: uppercase;
-}
-.provider-primary {
-  margin-top: 8px;
-  color: var(--green);
-  font-size: clamp(18px, 3vmin, 30px);
-  font-weight: 800;
-  line-height: 1.05;
-  overflow-wrap: anywhere;
-  text-shadow: 0 0 14px rgba(97, 255, 168, 0.45);
-}
-.provider-card.warning .provider-primary,
-.provider-card.error .provider-primary,
-.provider-card.missing .provider-primary {
-  color: var(--alert);
-  text-shadow: 0 0 14px rgba(255, 91, 120, 0.5);
-}
-.provider-secondary {
-  margin-top: 8px;
-  color: var(--faint);
-  font-size: 12px;
-  font-weight: 700;
-  line-height: 1.35;
-  overflow-wrap: anywhere;
-}
-.provider-links {
-  display: inline-flex;
-  gap: 12px;
-  white-space: nowrap;
-}
-.provider-links a {
-  display: inline-flex;
-  align-items: center;
-  min-height: 26px;
-  border: 1px solid rgba(255, 79, 216, 0.28);
-  border-radius: 6px;
-  background: rgba(13, 18, 32, 0.62);
-  padding: 4px 8px;
-  color: var(--magenta);
-  font-size: 12px;
-  text-decoration: none;
-  font-weight: 800;
-  text-shadow: 0 0 10px rgba(255, 79, 216, 0.55);
-}
-.provider-links a:hover {
-  text-decoration: underline;
-}
-@media (max-width: 720px) {
-  body {
-    min-height: 100%;
-    padding: calc(env(safe-area-inset-top) + 16px) calc(env(safe-area-inset-right) + 14px) calc(env(safe-area-inset-bottom) + 16px) calc(env(safe-area-inset-left) + 14px);
-  }
-  .cards {
-    flex-direction: column;
-  }
-  .card {
-    min-height: 338px;
-  }
-  .head {
-    align-items: flex-start;
-    flex-direction: column;
-    min-height: 0;
-  }
-  .freshness {
-    align-items: flex-start;
-    max-width: 100%;
-  }
-  .source { text-align: left; }
-  .provider-head {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-  .numrow {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .reset {
-    padding-bottom: 0;
-    text-align: left;
-  }
-}
-</style>
-${themeBootScript()}
-</head>
-<body>
-<main class="cards">
-  <section class="card" aria-label="Claude usage">
-    <div class="head">
-      <div class="brand claude">Claude</div>
-      <div class="freshness" id="fresh_claude">
-        <div class="age" id="age_claude">No data</div>
-        <div class="source" id="source_claude">Standby</div>
-      </div>
-    </div>
-    <div class="mode">${DISPLAY_MODE === 'remaining' ? 'Remaining' : 'Used'}</div>
-    <div class="metrics">
-      <div class="metric">
-        <div class="label">5 hours</div>
-        <div class="numrow">
-          <div class="big"><span id="num_claude_five">--</span><span class="percent" id="pct_claude_five"></span></div>
-          <div class="reset" id="reset_claude_five"></div>
-        </div>
-        <div class="bar"><i id="bar_claude_five"></i></div>
-      </div>
-      <div class="metric">
-        <div class="label">Weekly</div>
-        <div class="numrow">
-          <div class="big"><span id="num_claude_seven">--</span><span class="percent" id="pct_claude_seven"></span></div>
-          <div class="reset" id="reset_claude_seven"></div>
-        </div>
-        <div class="bar"><i id="bar_claude_seven"></i></div>
-      </div>
-    </div>
-  </section>
-  <section class="card" aria-label="Codex usage">
-    <div class="head">
-      <div class="brand codex">Codex</div>
-      <div class="freshness" id="fresh_codex">
-        <div class="age" id="age_codex">No data</div>
-        <div class="source" id="source_codex">Standby</div>
-      </div>
-    </div>
-    <div class="mode">${DISPLAY_MODE === 'remaining' ? 'Remaining' : 'Used'}</div>
-    <div class="metrics">
-      <div class="metric">
-        <div class="label">5 hours</div>
-        <div class="numrow">
-          <div class="big"><span id="num_codex_five">--</span><span class="percent" id="pct_codex_five"></span></div>
-          <div class="reset" id="reset_codex_five"></div>
-        </div>
-        <div class="bar"><i id="bar_codex_five"></i></div>
-      </div>
-      <div class="metric">
-        <div class="label">Weekly</div>
-        <div class="numrow">
-          <div class="big"><span id="num_codex_seven">--</span><span class="percent" id="pct_codex_seven"></span></div>
-          <div class="reset" id="reset_codex_seven"></div>
-        </div>
-        <div class="bar"><i id="bar_codex_seven"></i></div>
-      </div>
-    </div>
-  </section>
-</main>
-<footer class="providers" aria-label="Provider balances">
-  <div class="provider-head">
-    <div><span class="provider-title">其他訂閱額度剩餘</span> <span id="provider_summary">Loading provider balances...</span></div>
-  <nav class="provider-links" aria-label="Dashboard links">
-    <a href="/settings">&#9881; SETTINGS</a>
-    <a href="/details">DETAILS</a>
-  </nav>
-  </div>
-  <div class="provider-grid" id="provider_cards"></div>
-</footer>
-<script>
-const COLORS = {
-  claude: '#57E7FF',
-  codex: '#FF4FD8',
-  alert: '#FF5B78',
-  faint: '#4D6076',
-};
-const ALERT_PERCENT = ${JSON.stringify(ALERT_PERCENT)};
-const DISPLAY_MODE = ${JSON.stringify(DISPLAY_MODE)};
-const $ = (id) => document.getElementById(id);
-
-function esc(value) {
-  return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;'
-  }[ch]));
-}
-
-function resetText(timestamp) {
-  if (!timestamp) return '';
-  const seconds = Math.floor((timestamp - Date.now()) / 1000);
-  if (seconds <= 0) return 'Reset';
-  const days = Math.floor(seconds / 86400);
-  const hours = Math.floor((seconds % 86400) / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  if (days > 0) return 'Reset in ' + days + 'd ' + hours + 'h';
-  if (hours > 0) return 'Reset in ' + hours + 'h ' + minutes + 'm';
-  return 'Reset in ' + Math.max(0, minutes) + 'm';
-}
-
-function ageText(timestamp) {
-  if (!timestamp) return 'No data';
-  const seconds = Math.floor((Date.now() - timestamp) / 1000);
-  if (seconds < 60) return 'Updated now';
-  if (seconds < 3600) return 'Updated ' + Math.floor(seconds / 60) + 'm ago';
-  if (seconds < 86400) return 'Updated ' + Math.floor(seconds / 3600) + 'h ago';
-  return 'Updated ' + Math.floor(seconds / 86400) + 'd ago';
-}
-
-function sourceText(usage) {
-  const source = usage && usage.source ? String(usage.source) : 'unknown source';
-  if (usage && usage.stale) return 'STALE · ' + source;
-  return 'LIVE · ' + source;
-}
-
-function providerSummaryText(data) {
-  if (data && data.summary) return data.summary;
-  const rows = data && data.providers;
-  if (!rows || rows.length === 0) return 'Provider balances unavailable';
-  return rows.map((row) => (row.name || row.id || 'Provider') + ' ' + (row.primary || '--')).join(' · ');
-}
-
-function providerCardsHtml(data) {
-  const rows = data && data.providers;
-  if (!rows || rows.length === 0) {
-    return '<section class="provider-card missing"><div class="provider-name">Providers</div><div class="provider-primary">Unavailable</div><div class="provider-secondary">No provider balance rows returned.</div></section>';
-  }
-  return rows.map((row) => {
-    const status = String(row.status || 'missing').toLowerCase().replace(/[^a-z0-9_-]/g, '');
-    return '<section class="provider-card ' + esc(status) + '">'
-      + '<div class="provider-name">' + esc(row.name || row.id || 'Provider') + ' · ' + esc(row.status || 'missing') + '</div>'
-      + '<div class="provider-primary">' + esc(row.primary || '--') + '</div>'
-      + '<div class="provider-secondary">' + esc(row.secondary || ageText(row.updatedAt)) + '</div>'
-      + '</section>';
-  }).join('');
-}
-
-function setFreshness(provider, usage) {
-  const card = document.querySelector('[aria-label="' + (provider === 'claude' ? 'Claude usage' : 'Codex usage') + '"]');
-  const fresh = $('fresh_' + provider);
-  const age = $('age_' + provider);
-  const source = $('source_' + provider);
-  const updatedAt = usage && (usage.updatedAt || usage.fetchedAt);
-  const stale = Boolean(usage && usage.stale);
-  if (card) card.classList.toggle('stale', stale);
-  if (fresh) fresh.classList.toggle('stale', stale);
-  age.textContent = (stale ? 'STALE · ' : '') + ageText(updatedAt);
-  source.textContent = stale && usage && usage.staleReason
-    ? sourceText(usage) + ' · ' + usage.staleReason
-    : sourceText(usage);
-}
-
-function setMetric(prefix, data, baseColor) {
-  const number = $('num_' + prefix);
-  const percent = $('pct_' + prefix);
-  const bar = $('bar_' + prefix);
-  const reset = $('reset_' + prefix);
-
-  if (!data || typeof data.used !== 'number') {
-    number.textContent = '--';
-    number.style.color = COLORS.faint;
-    percent.textContent = '';
-    bar.style.width = '0';
-    reset.textContent = '';
-    return;
-  }
-
-  const displayValue = DISPLAY_MODE === 'remaining'
-    ? Math.max(0, 100 - data.used)
-    : data.used;
-  const color = data.used >= ALERT_PERCENT ? COLORS.alert : baseColor;
-  number.textContent = String(Math.round(displayValue));
-  number.style.color = color;
-  percent.textContent = '%';
-  percent.style.color = color;
-  bar.style.width = Math.max(2, Math.min(100, displayValue)) + '%';
-  bar.style.background = color;
-  reset.textContent = resetText(data.resetAt);
-}
-
-const INITIAL_USAGE = ${initialUsage ? JSON.stringify(initialUsage) : 'null'};
-
-function applyUsage(usage) {
-  const claude = usage.claude || {};
-  const codex = usage.codex || {};
-  setMetric('claude_five', claude.five, COLORS.claude);
-  setMetric('claude_seven', claude.seven, COLORS.claude);
-  setMetric('codex_five', codex.five, COLORS.codex);
-  setMetric('codex_seven', codex.seven, COLORS.codex);
-  setFreshness('claude', claude);
-  setFreshness('codex', codex);
-}
-
-async function refreshUsage() {
-  try {
-    const response = await fetch('/api/usage', { cache: 'no-store' });
-    const usage = await response.json();
-    applyUsage(usage);
-  } catch (error) {
-    $('age_claude').textContent = 'Offline';
-    $('age_codex').textContent = 'Offline';
-    $('source_claude').textContent = 'Network unavailable';
-    $('source_codex').textContent = 'Network unavailable';
-  }
-}
-
-async function refreshProviders() {
-  try {
-    const response = await fetch('/api/providers', { cache: 'no-store' });
-    const data = await response.json();
-    $('provider_summary').textContent = providerSummaryText(data);
-    $('provider_cards').innerHTML = providerCardsHtml(data);
-  } catch (error) {
-    $('provider_summary').textContent = 'Provider balances offline';
-    $('provider_cards').innerHTML = '<section class="provider-card error"><div class="provider-name">Providers</div><div class="provider-primary">Offline</div><div class="provider-secondary">Could not load /api/providers.</div></section>';
-  }
-}
-
-let wakeLock = null;
-async function requestWakeLock() {
-  try {
-    if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen');
-  } catch (error) {}
-}
-
-if (INITIAL_USAGE) { applyUsage(INITIAL_USAGE); } else { refreshUsage(); }
-refreshProviders();
-setInterval(refreshUsage, 2000);
-setInterval(refreshProviders, 60000);
-requestWakeLock();
-
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') {
-    refreshUsage();
-    refreshProviders();
-    requestWakeLock();
-  }
-});
-
-document.body.addEventListener('click', () => {
-  refreshUsage();
-  refreshProviders();
-  requestWakeLock();
-  const page = document.documentElement;
-  if (page.requestFullscreen && !document.fullscreenElement) {
-    try {
-      page.requestFullscreen();
-    } catch (error) {}
-  }
-});
-</script>
-</body>
-</html>`;
-}
-
-function detailsPageHtml() {
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AI Usage Details</title>
-<style>
-:root {
-  --bg: #080B12;
-  --panel: #0D1220;
-  --text: #E8FBFF;
-  --muted: #7D92A8;
-  --line: rgba(87, 231, 255, 0.22);
-  --claude: #57E7FF;
-  --codex: #FF4FD8;
-  --ok: #61FFA8;
-  --warn: #FF5B78;
-  --bad: #FF5B78;
-}
-* { box-sizing: border-box; }
-html, body {
-  margin: 0;
-  min-height: 100%;
-  color: var(--text);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", "Noto Sans Mono CJK TC", monospace;
-}
-body {
-  padding: 24px;
-  background:
-    linear-gradient(rgba(87, 231, 255, 0.04) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255, 79, 216, 0.035) 1px, transparent 1px),
-    radial-gradient(circle at 10% 8%, rgba(87, 231, 255, 0.16), transparent 26%),
-    radial-gradient(circle at 92% 16%, rgba(255, 79, 216, 0.12), transparent 25%),
-    var(--bg);
-  background-size: 42px 42px, 42px 42px, auto, auto, auto;
-}
-main {
-  max-width: 1480px;
-  margin: 0 auto;
-}
-.topbar {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 16px;
-}
-h1 {
-  margin: 0;
-  font-size: 28px;
-  line-height: 1.15;
-  letter-spacing: 0;
-  color: var(--claude);
-  text-transform: uppercase;
-  text-shadow: 0 0 16px rgba(87, 231, 255, 0.7);
-}
-.stamp {
-  color: var(--muted);
-  font-size: 14px;
-  white-space: nowrap;
-}
-.topnav {
-  display: inline-flex;
-  gap: 10px;
-  align-items: center;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 800;
-  text-transform: uppercase;
-}
-.topnav a {
-  border: 1px solid rgba(255, 79, 216, 0.28);
-  border-radius: 6px;
-  background: rgba(13, 18, 32, 0.62);
-  color: var(--codex);
-  padding: 5px 8px;
-  text-decoration: none;
-  text-shadow: 0 0 10px rgba(255, 79, 216, 0.45);
-}
-.grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  margin-bottom: 14px;
-}
-.panel {
-  background: linear-gradient(180deg, rgba(17, 24, 42, 0.96), rgba(9, 13, 24, 0.98));
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 14px;
-  box-shadow: 0 0 22px rgba(87, 231, 255, 0.08), inset 0 0 22px rgba(87, 231, 255, 0.035);
-}
-.metric-title {
-  color: var(--muted);
-  font-size: 13px;
-  font-weight: 700;
-  text-transform: uppercase;
-}
-.metric-value {
-  margin-top: 8px;
-  font-size: 28px;
-  font-weight: 800;
-  line-height: 1;
-  color: var(--claude);
-  text-shadow: 0 0 12px rgba(87, 231, 255, 0.45);
-}
-.metric-sub {
-  margin-top: 6px;
-  color: var(--muted);
-  font-size: 13px;
-  line-height: 1.35;
-}
-.section {
-  margin-top: 14px;
-}
-.section h2 {
-  margin: 0 0 10px 0;
-  font-size: 18px;
-  line-height: 1.2;
-  letter-spacing: 0;
-  color: var(--codex);
-  text-transform: uppercase;
-  text-shadow: 0 0 12px rgba(255, 79, 216, 0.45);
-}
-table {
-  width: 100%;
-  border-collapse: collapse;
-  table-layout: fixed;
-  font-size: 13px;
-}
-th, td {
-  border-top: 1px solid var(--line);
-  padding: 8px 7px;
-  text-align: right;
-  vertical-align: top;
-}
-th {
-  color: var(--muted);
-  font-size: 11px;
-  text-transform: uppercase;
-  white-space: nowrap;
-}
-td:first-child,
-th:first-child {
-  text-align: left;
-}
-.wide {
-  width: 28%;
-}
-.path {
-  overflow-wrap: anywhere;
-  color: var(--muted);
-}
-.source-action {
-  appearance: none;
-  border: 0;
-  background: none;
-  color: var(--codex);
-  cursor: pointer;
-  font: inherit;
-  font-weight: 700;
-  padding: 0;
-  text-align: left;
-  text-decoration: underline;
-  overflow-wrap: anywhere;
-}
-.source-action:focus-visible {
-  outline: 2px solid var(--codex);
-  outline-offset: 2px;
-}
-.tag {
-  display: inline-block;
-  min-width: 0;
-  padding: 2px 7px;
-  border: 1px solid rgba(87, 231, 255, 0.28);
-  border-radius: 6px;
-  background: rgba(87, 231, 255, 0.08);
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 700;
-  white-space: nowrap;
-}
-.tag.hermes {
-  background: rgba(255, 79, 216, 0.10);
-  color: var(--codex);
-}
-.tag.ok {
-  background: rgba(97, 255, 168, 0.10);
-  color: var(--ok);
-}
-.tag.warning {
-  background: rgba(255, 91, 120, 0.10);
-  color: var(--warn);
-}
-.tag.error {
-  background: rgba(255, 91, 120, 0.10);
-  color: var(--bad);
-}
-.tag.missing {
-  background: rgba(125, 146, 168, 0.10);
-  color: var(--muted);
-}
-.money {
-  color: var(--ok);
-  font-weight: 800;
-}
-.warn {
-  color: var(--warn);
-  font-weight: 800;
-}
-.empty {
-  color: var(--muted);
-  padding: 18px 0 4px;
-}
-@media (max-width: 960px) {
-  body { padding: 14px; }
-  .topbar { align-items: flex-start; flex-direction: column; }
-  .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  table { min-width: 940px; }
-  .table-wrap { overflow-x: auto; }
-}
-@media (max-width: 560px) {
-  .grid { grid-template-columns: 1fr; }
-}
-</style>
-${themeBootScript()}
-</head>
-<body>
-<main>
-  <div class="topbar">
-    <h1>AI Usage Details</h1>
-    <div class="topnav"><a href="/">Dashboard</a><a href="/settings">Settings</a><span class="stamp" id="stamp">Loading...</span></div>
-  </div>
-
-  <div class="grid">
-    <section class="panel">
-      <div class="metric-title">Claude Code</div>
-      <div class="metric-value" id="claude_tokens">--</div>
-      <div class="metric-sub" id="claude_sub">--</div>
-    </section>
-    <section class="panel">
-      <div class="metric-title">Codex</div>
-      <div class="metric-value" id="codex_tokens">--</div>
-      <div class="metric-sub" id="codex_sub">--</div>
-    </section>
-    <section class="panel">
-      <div class="metric-title">Hermes-likely Codex</div>
-      <div class="metric-value" id="hermes_tokens">--</div>
-      <div class="metric-sub" id="hermes_sub">--</div>
-    </section>
-    <section class="panel">
-      <div class="metric-title">Codex Limit Snapshot</div>
-      <div class="metric-value" id="limit_value">--</div>
-      <div class="metric-sub" id="limit_sub">--</div>
-    </section>
-  </div>
-
-  <section class="panel section">
-    <h2>Provider Balances</h2>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th class="wide">Provider</th>
-            <th>Status</th>
-            <th>Balance</th>
-            <th>Detail</th>
-            <th>Source</th>
-            <th>Updated</th>
-          </tr>
-        </thead>
-        <tbody id="providers"></tbody>
-      </table>
-    </div>
-  </section>
-
-  <section class="panel section">
-    <h2>Claude by Model</h2>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th class="wide">Model</th>
-            <th>Req</th>
-            <th>Input</th>
-            <th>Cache Write</th>
-            <th>Cache Read</th>
-            <th>Output</th>
-            <th>Est. API Cost</th>
-          </tr>
-        </thead>
-        <tbody id="claude_models"></tbody>
-      </table>
-    </div>
-  </section>
-
-  <section class="panel section">
-    <h2>Codex by Model</h2>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th class="wide">Model</th>
-            <th>Turns</th>
-            <th>Input</th>
-            <th>Cached</th>
-            <th>Output</th>
-            <th>Reasoning</th>
-            <th>Est. API Cost</th>
-          </tr>
-        </thead>
-        <tbody id="codex_models"></tbody>
-      </table>
-    </div>
-  </section>
-
-  <section class="panel section">
-    <h2>Recent Codex Sessions</h2>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th class="wide">Session</th>
-            <th>Model</th>
-            <th>CWD</th>
-            <th>Turns</th>
-            <th>Input</th>
-            <th>Cached</th>
-            <th>Output</th>
-            <th>Est. API Cost</th>
-          </tr>
-        </thead>
-        <tbody id="codex_sessions"></tbody>
-      </table>
-    </div>
-  </section>
-</main>
-<script>
-const nf = new Intl.NumberFormat('en-US');
-const cf = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
-const $ = (id) => document.getElementById(id);
-
-function fmtTokens(value) {
-  value = Number(value || 0);
-  if (value >= 1000000) return (value / 1000000).toFixed(value >= 10000000 ? 1 : 2) + 'M';
-  if (value >= 1000) return (value / 1000).toFixed(value >= 100000 ? 0 : 1) + 'K';
-  return nf.format(value);
-}
-
-function fmtFull(value) {
-  return nf.format(Math.round(Number(value || 0)));
-}
-
-function fmtCost(value) {
-  return cf.format(Number(value || 0));
-}
-
-function age(ts) {
-  if (!ts) return 'no data';
-  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (sec < 60) return 'updated now';
-  if (sec < 3600) return 'updated ' + Math.floor(sec / 60) + 'm ago';
-  return 'updated ' + Math.floor(sec / 3600) + 'h ago';
-}
-
-function resetText(ts) {
-  if (!ts) return 'no reset';
-  const sec = Math.floor((ts - Date.now()) / 1000);
-  if (sec <= 0) return 'reset now';
-  const hours = Math.floor(sec / 3600);
-  const min = Math.floor((sec % 3600) / 60);
-  return hours > 0 ? 'resets in ' + hours + 'h ' + min + 'm' : 'resets in ' + min + 'm';
-}
-
-function td(text, cls) {
-  return '<td' + (cls ? ' class="' + cls + '"' : '') + '>' + text + '</td>';
-}
-
-function esc(value) {
-  return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;'
-  }[ch]));
-}
-
-function tdSafe(text, cls) {
-  return td(esc(text), cls);
-}
-
-function emptyRow(cols) {
-  return '<tr><td class="empty" colspan="' + cols + '">No data in this lookback window.</td></tr>';
-}
-
-function sourceLabel(source) {
-  const text = String(source || '');
-  if (!text) return '--';
-  if (text.endsWith('/.hermes/.env')) return '~/.hermes/.env';
-  if (text.endsWith('/.hermes/config.yaml')) return '~/.hermes/config.yaml';
-  return text;
-}
-
-function sourceCell(source) {
-  const label = sourceLabel(source);
-  if (label === '--') return tdSafe('--', 'path');
-  return td(
-    '<button type="button" class="source-action" data-copy="' + esc(label) + '" title="Copy credential source path">' + esc(label) + '</button>',
-    'path'
-  );
-}
-
-function statusTag(status) {
-  const clean = String(status || 'missing').toLowerCase().replace(/[^a-z0-9_-]/g, '');
-  return '<span class="tag ' + clean + '">' + esc(status || 'missing') + '</span>';
-}
-
-function renderProviders(providerData) {
-  const rows = providerData && providerData.providers ? providerData.providers : providerData;
-  if (!rows || rows.length === 0) return emptyRow(6);
-  return rows.map((row) => '<tr>'
-    + tdSafe(row.name || row.id || 'provider')
-    + td(statusTag(row.status))
-    + tdSafe(row.primary || '--', row.status === 'ok' ? 'money' : row.status === 'warning' ? 'warn' : '')
-    + tdSafe(row.secondary || '--')
-    + sourceCell(row.source)
-    + tdSafe(age(row.updatedAt))
-    + '</tr>').join('');
-}
-
-function renderClaudeModels(rows) {
-  if (!rows || rows.length === 0) return emptyRow(7);
-  return rows.map((row) => {
-    const u = row.usage || {};
-    return '<tr>'
-      + td(row.model || 'unknown')
-      + td(fmtFull(u.requests))
-      + td(fmtFull(u.inputTokens))
-      + td(fmtFull(u.cacheCreationInputTokens))
-      + td(fmtFull(u.cacheReadInputTokens))
-      + td(fmtFull(u.outputTokens))
-      + td(fmtCost(u.estimatedCostUsd), 'money')
-      + '</tr>';
-  }).join('');
-}
-
-function renderCodexModels(rows) {
-  if (!rows || rows.length === 0) return emptyRow(7);
-  return rows.map((row) => {
-    const u = row.usage || {};
-    return '<tr>'
-      + td(row.model || 'unknown')
-      + td(fmtFull(u.requests))
-      + td(fmtFull(u.inputTokens))
-      + td(fmtFull(u.cachedInputTokens))
-      + td(fmtFull(u.outputTokens))
-      + td(fmtFull(u.reasoningOutputTokens))
-      + td(fmtCost(u.estimatedCostUsd), 'money')
-      + '</tr>';
-  }).join('');
-}
-
-function renderCodexSessions(rows) {
-  if (!rows || rows.length === 0) return emptyRow(8);
-  return rows.slice(0, 30).map((row) => {
-    const u = row.usage || {};
-    const tag = row.hermesLikely ? '<span class="tag hermes">Hermes-likely</span> ' : '';
-    return '<tr>'
-      + td(tag + (row.name || row.id || 'session'))
-      + td(row.model || 'unknown')
-      + td(row.cwd || '', 'path')
-      + td(fmtFull(u.requests))
-      + td(fmtFull(u.inputTokens))
-      + td(fmtFull(u.cachedInputTokens))
-      + td(fmtFull(u.outputTokens))
-      + td(fmtCost(u.estimatedCostUsd), 'money')
-      + '</tr>';
-  }).join('');
-}
-
-async function refreshDetails() {
-  const response = await fetch('/api/details', { cache: 'no-store' });
-  const data = await response.json();
-  const claude = data.claude || {};
-  const codex = data.codex || {};
-  const providers = data.providers || {};
-  const ct = claude.totals || {};
-  const xt = codex.totals || {};
-  const ht = codex.hermesTotals || {};
-  const limit = codex.latestRateLimits && codex.latestRateLimits.rateLimits;
-
-  $('stamp').textContent = 'Last ' + data.lookbackHours + 'h · ' + new Date(data.generatedAt).toLocaleString();
-  $('claude_tokens').textContent = fmtTokens(ct.totalTokens);
-  $('claude_sub').innerHTML = fmtFull(ct.requests) + ' requests · ' + '<span class="money">' + fmtCost(ct.estimatedCostUsd) + '</span> est. API cost';
-  $('codex_tokens').textContent = fmtTokens(xt.inputTokens + xt.outputTokens);
-  $('codex_sub').innerHTML = fmtFull(xt.requests) + ' turns · ' + '<span class="money">' + fmtCost(xt.estimatedCostUsd) + '</span> est. API cost';
-  $('hermes_tokens').textContent = fmtTokens(ht.inputTokens + ht.outputTokens);
-  $('hermes_sub').innerHTML = fmtFull(ht.requests) + ' turns · ' + '<span class="money">' + fmtCost(ht.estimatedCostUsd) + '</span> est. API cost';
-
-  if (limit && limit.primary) {
-    const used = Math.round(limit.primary.used_percent || 0);
-    const remaining = Math.max(0, 100 - used);
-    const weeklyUsed = Math.round((limit.secondary && limit.secondary.used_percent) || 0);
-    const weeklyRemaining = Math.max(0, 100 - weeklyUsed);
-    $('limit_value').textContent = remaining + '% left';
-    $('limit_value').className = (limit.primary.used_percent || 0) >= ${JSON.stringify(ALERT_PERCENT)} ? 'metric-value warn' : 'metric-value';
-    $('limit_sub').textContent = '5h used ' + used + '% · weekly left ' + weeklyRemaining + '% (used ' + weeklyUsed + '%) · '
-      + resetText((limit.primary.resets_at || 0) * 1000) + ' · ' + age(codex.latestRateLimits.timestamp);
-  } else {
-    $('limit_value').textContent = '--';
-    $('limit_sub').textContent = 'No Codex rate snapshot found';
-  }
-
-  $('providers').innerHTML = renderProviders(providers);
-  $('claude_models').innerHTML = renderClaudeModels(claude.byModel);
-  $('codex_models').innerHTML = renderCodexModels(codex.byModel);
-  $('codex_sessions').innerHTML = renderCodexSessions(codex.sessions);
-}
-
-refreshDetails().catch((error) => {
-  $('stamp').textContent = 'Failed to load details';
-});
-setInterval(() => refreshDetails().catch(() => {}), 10000);
-
-document.addEventListener('click', async (event) => {
-  const button = event.target && event.target.closest ? event.target.closest('.source-action') : null;
-  if (!button) return;
-  const text = button.getAttribute('data-copy') || '';
-  try {
-    await navigator.clipboard.writeText(text);
-    const previous = button.textContent;
-    button.textContent = 'Copied';
-    setTimeout(() => { button.textContent = previous; }, 900);
-  } catch (error) {
-    button.textContent = text;
-  }
-});
-</script>
-</body>
-</html>`;
-}
-
-function settingsPageHtml() {
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AI Usage Settings</title>
-<style>
-:root {
-  --bg: #080B12;
-  --panel: #0D1220;
-  --panel-2: #11182A;
-  --text: #E8FBFF;
-  --muted: #7D92A8;
-  --faint: #4D6076;
-  --line: rgba(87, 231, 255, 0.28);
-  --cyan: #57E7FF;
-  --magenta: #FF4FD8;
-  --green: #61FFA8;
-  --alert: #FF5B78;
-}
-* { box-sizing: border-box; }
-html, body {
-  margin: 0;
-  min-height: 100%;
-  color: var(--text);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", "Noto Sans Mono CJK TC", monospace;
-}
-body {
-  padding: 24px;
-  background:
-    linear-gradient(rgba(87, 231, 255, 0.045) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255, 79, 216, 0.04) 1px, transparent 1px),
-    radial-gradient(circle at 18% 12%, rgba(87, 231, 255, 0.18), transparent 26%),
-    radial-gradient(circle at 88% 18%, rgba(255, 79, 216, 0.13), transparent 24%),
-    var(--bg);
-  background-size: 42px 42px, 42px 42px, auto, auto, auto;
-}
-body::after {
-  content: "";
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  background: repeating-linear-gradient(0deg, rgba(255,255,255,0.025), rgba(255,255,255,0.025) 1px, transparent 1px, transparent 4px);
-  mix-blend-mode: screen;
-  opacity: 0.45;
-}
-main {
-  position: relative;
-  max-width: 1120px;
-  margin: 0 auto;
-}
-.topbar {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 16px;
-}
-h1 {
-  margin: 0;
-  color: var(--cyan);
-  font-size: 28px;
-  line-height: 1.15;
-  letter-spacing: 0;
-  text-transform: uppercase;
-  text-shadow: 0 0 16px rgba(87, 231, 255, 0.7);
-}
-a {
-  color: var(--magenta);
-  font-weight: 800;
-  text-decoration: none;
-  text-shadow: 0 0 10px rgba(255, 79, 216, 0.55);
-}
-.grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-}
-.panel {
-  background: linear-gradient(180deg, rgba(17, 24, 42, 0.96), rgba(9, 13, 24, 0.98));
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 16px;
-  box-shadow: 0 0 24px rgba(87, 231, 255, 0.09), inset 0 0 24px rgba(87, 231, 255, 0.035);
-}
-.panel h2 {
-  margin: 0 0 14px 0;
-  color: var(--magenta);
-  font-size: 16px;
-  line-height: 1.2;
-  letter-spacing: 0;
-  text-transform: uppercase;
-  text-shadow: 0 0 12px rgba(255, 79, 216, 0.45);
-}
-.row {
-  display: grid;
-  grid-template-columns: minmax(148px, 0.35fr) minmax(0, 1fr) auto;
-  align-items: end;
-  gap: 10px;
-  margin-top: 12px;
-}
-.toplinks {
-  display: inline-flex;
-  gap: 10px;
-  align-items: center;
-  font-size: 12px;
-  text-transform: uppercase;
-}
-.toplinks a {
-  border: 1px solid rgba(255, 79, 216, 0.28);
-  border-radius: 6px;
-  background: rgba(13, 18, 32, 0.62);
-  padding: 5px 8px;
-}
-.provider-list {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.panel.wide {
-  grid-column: 1 / -1;
-}
-.provider-row {
-  display: grid;
-  grid-template-columns: minmax(108px, 0.7fr) minmax(116px, 0.75fr) minmax(180px, 1.4fr) minmax(120px, 0.8fr) minmax(84px, 0.5fr) auto auto auto;
-  gap: 8px;
-  align-items: end;
-  border-top: 1px solid rgba(87, 231, 255, 0.16);
-  padding-top: 12px;
-  min-width: 0;
-}
-.provider-row input, .provider-row > div {
-  min-width: 0;
-}
-@media (max-width: 860px) {
-  .provider-row {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-.provider-row:first-child {
-  border-top: 0;
-  padding-top: 0;
-}
-.provider-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 12px;
-}
-.checkrow {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 40px;
-}
-.checkrow input {
-  width: 18px;
-  min-height: 18px;
-}
-label {
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 800;
-  line-height: 1.25;
-  text-transform: uppercase;
-}
-input,
-select {
-  width: 100%;
-  min-height: 40px;
-  border: 1px solid rgba(87, 231, 255, 0.28);
-  border-radius: 6px;
-  background: rgba(13, 18, 32, 0.86);
-  color: var(--text);
-  font: inherit;
-  padding: 9px 10px;
-  outline: none;
-  box-shadow: inset 0 0 16px rgba(87, 231, 255, 0.035);
-}
-select {
-  appearance: none;
-  background-image: linear-gradient(45deg, transparent 50%, var(--cyan) 50%), linear-gradient(135deg, var(--cyan) 50%, transparent 50%);
-  background-position: calc(100% - 18px) 55%, calc(100% - 12px) 55%;
-  background-size: 6px 6px;
-  background-repeat: no-repeat;
-  padding-right: 32px;
-  cursor: pointer;
-}
-input[type="color"] {
-  min-height: 44px;
-  padding: 4px;
-  border: 1px solid rgba(87, 231, 255, 0.35);
-  cursor: pointer;
-}
-.color-hex {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
-  color: rgba(230, 240, 255, 0.55);
-  margin-left: 10px;
-  letter-spacing: 0.08em;
-}
-input:focus,
-select:focus {
-  border-color: var(--cyan);
-  box-shadow: 0 0 14px rgba(87, 231, 255, 0.18), inset 0 0 16px rgba(87, 231, 255, 0.05);
-}
-button {
-  min-height: 40px;
-  border: 1px solid rgba(255, 79, 216, 0.38);
-  border-radius: 6px;
-  background: rgba(255, 79, 216, 0.08);
-  color: var(--magenta);
-  cursor: pointer;
-  font: inherit;
-  font-size: 12px;
-  font-weight: 800;
-  padding: 9px 12px;
-  text-transform: uppercase;
-  text-shadow: 0 0 10px rgba(255, 79, 216, 0.45);
-}
-button.primary {
-  border-color: rgba(87, 231, 255, 0.46);
-  background: rgba(87, 231, 255, 0.10);
-  color: var(--cyan);
-}
-.status {
-  min-height: 24px;
-  margin-top: 12px;
-  color: var(--muted);
-  font-size: 13px;
-  line-height: 1.35;
-}
-.status.ok { color: var(--green); text-shadow: 0 0 10px rgba(97, 255, 168, 0.42); }
-.status.error { color: var(--alert); text-shadow: 0 0 10px rgba(255, 91, 120, 0.42); }
-.actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
-  margin-top: 14px;
-}
-@media (max-width: 820px) {
-  body { padding: 14px; }
-  .topbar { align-items: flex-start; flex-direction: column; }
-  .grid { grid-template-columns: 1fr; }
-  .row { grid-template-columns: 1fr; align-items: stretch; }
-  .provider-row { grid-template-columns: 1fr; }
-  .checkrow { justify-content: flex-start; }
-}
-</style>
-${themeBootScript()}
-</head>
-<body>
-<main>
-  <div class="topbar">
-    <h1>Settings</h1>
-    <div class="toplinks"><a href="/" aria-label="Back to dashboard">Dashboard</a><a href="/details">Details</a></div>
-  </div>
-  <form id="settings_form">
-    <div class="grid">
-      <section class="panel">
-        <h2>Data Sources</h2>
-        <div class="row">
-          <label for="claude_path">Claude credentials</label>
-          <input id="claude_path" name="claudeCredentialsPath" autocomplete="off">
-          <button type="button" data-test="claude">Test</button>
-        </div>
-        <div class="row">
-          <label for="codex_dir">Codex sessions</label>
-          <input id="codex_dir" name="codexSessionsDir" autocomplete="off">
-          <button type="button" data-test="codex">Test</button>
-        </div>
-      </section>
-      <section class="panel">
-        <h2>Theme</h2>
-        <div class="row">
-          <label for="theme_preset">Preset</label>
-          <select id="theme_preset" name="themePreset">
-            <option value="cyberpunk">Cyberpunk</option>
-            <option value="aurora">Aurora</option>
-            <option value="graphite">Graphite</option>
-            <option value="volt">Volt</option>
-          </select>
-          <button type="button" id="theme_reset">Reset</button>
-        </div>
-        <div class="row">
-          <label for="accent_primary">Primary accent</label>
-          <input id="accent_primary" data-hex name="accentPrimary" type="color"><span class="color-hex"></span>
-        </div>
-        <div class="row">
-          <label for="accent_secondary">Secondary accent</label>
-          <input id="accent_secondary" data-hex name="accentSecondary" type="color"><span class="color-hex"></span>
-        </div>
-        <div class="row">
-          <label for="bg_base">Background</label>
-          <input id="bg_base" data-hex name="bgBase" type="color"><span class="color-hex"></span>
-        </div>
-        <div class="row">
-          <label for="panel_base">Panels</label>
-          <input id="panel_base" data-hex name="panelBase" type="color"><span class="color-hex"></span>
-    
-      </section>
-      <section class="panel wide">
-        <h2>Balance Providers</h2>
-        <div id="provider_list" class="provider-list"></div>
-        <div class="provider-actions">
-          <select id="provider_template" aria-label="Provider template"></select>
-          <button type="button" id="add_provider">ADD PROVIDER</button>
-        </div>
-      </section>
-    </div>
-    <div class="actions">
-      <button type="submit" class="primary">Save</button>
-    </div>
-    <div id="status" class="status"></div>
-  </form>
-</main>
-<script>
-const $ = (id) => document.getElementById(id);
-const ProviderTemplates = ${JSON.stringify(providerTemplates())};
-let currentProviders = [];
-const themeApi = window.DashboardTheme;
-const themeFields = {
-  accentPrimary: 'accent_primary',
-  accentSecondary: 'accent_secondary',
-  bgBase: 'bg_base',
-  panelBase: 'panel_base'
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const STATIC_CONTENT_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
 };
 
-function setStatus(message, ok) {
-  const el = $('status');
-  el.textContent = message || '';
-  el.className = 'status ' + (message ? (ok ? 'ok' : 'error') : '');
-}
-
-function esc(value) {
-  return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;'
-  }[ch]));
-}
-
-function providerTemplateOptions(templates) {
-  $('provider_template').innerHTML = (templates || ProviderTemplates).map((template, index) => {
-    return '<option value="' + index + '">' + esc(template.label || template.id || 'Provider') + '</option>';
-  }).join('');
-}
-
-function normalizeProvider(provider, index) {
-  const source = provider && typeof provider === 'object' ? provider : {};
-  return {
-    id: String(source.id || source.label || ('provider-' + index)).trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || ('provider-' + index),
-    label: String(source.label || source.id || 'Provider'),
-    api_key: String(source.api_key || ''),
-    url: String(source.url || ''),
-    auth_style: String(source.auth_style || 'bearer'),
-    extract: String(source.extract || ''),
-    unit: String(source.unit || ''),
-    enabled: source.enabled !== false
-  };
-}
-
-function renderProviders() {
-  $('provider_list').innerHTML = currentProviders.map((provider, index) => {
-    const base = 'provider_' + index + '_';
-    return '<div class="provider-row" data-provider-index="' + index + '">'
-      + '<div><label for="' + base + 'label">Label</label><input id="' + base + 'label" data-provider-field="label" value="' + esc(provider.label) + '"></div>'
-      + '<div><label for="' + base + 'key">Key</label><input id="' + base + 'key" data-provider-field="api_key" type="password" autocomplete="new-password" placeholder="' + esc(provider.api_key ? 'Stored ' + provider.api_key : '') + '"></div>'
-      + '<div><label for="' + base + 'url">URL</label><input id="' + base + 'url" data-provider-field="url" value="' + esc(provider.url) + '"></div>'
-      + '<div><label for="' + base + 'extract">Extract</label><input id="' + base + 'extract" data-provider-field="extract" value="' + esc(provider.extract) + '"></div>'
-      + '<div><label for="' + base + 'unit">Unit</label><input id="' + base + 'unit" data-provider-field="unit" value="' + esc(provider.unit) + '"></div>'
-      + '<div><label for="' + base + 'enabled">Enabled</label><div class="checkrow"><input id="' + base + 'enabled" data-provider-field="enabled" type="checkbox"' + (provider.enabled ? ' checked' : '') + '></div></div>'
-      + '<button type="button" data-provider-test="' + esc(provider.id) + '">TEST</button>'
-      + '<button type="button" data-provider-delete="' + index + '">Delete</button>'
-      + '</div>';
-  }).join('');
-}
-
-function syncProvidersFromDom() {
-  const rows = Array.from(document.querySelectorAll('.provider-row'));
-  currentProviders = rows.map((row, index) => {
-    const existing = currentProviders[index] || {};
-    const next = { ...existing };
-    for (const input of row.querySelectorAll('[data-provider-field]')) {
-      const field = input.getAttribute('data-provider-field');
-      if (field === 'enabled') next[field] = input.checked;
-      else next[field] = input.value.trim();
-    }
-    next.id = String(existing.id || next.label || ('provider-' + index)).trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || ('provider-' + index);
-    return normalizeProvider(next, index);
-  });
-}
-
-function addProviderFromTemplate() {
-  const template = ProviderTemplates[Number($('provider_template').value)] || ProviderTemplates[ProviderTemplates.length - 1];
-  const provider = normalizeProvider({ ...template }, currentProviders.length);
-  let id = provider.id;
-  let suffix = 2;
-  const ids = new Set(currentProviders.map((entry) => entry.id));
-  while (ids.has(id)) {
-    id = provider.id + '-' + suffix;
-    suffix += 1;
+function readPublicFile(relativePath) {
+  const resolved = path.resolve(PUBLIC_DIR, relativePath);
+  if (!resolved.startsWith(PUBLIC_DIR + path.sep)) return null;
+  try {
+    return fs.readFileSync(resolved, 'utf8');
+  } catch (error) {
+    return null;
   }
-  currentProviders.push({ ...provider, id });
-  renderProviders();
 }
 
-async function loadSettings() {
-  const response = await fetch('/api/settings', { cache: 'no-store' });
-  const settings = await response.json();
-  $('claude_path').value = settings.values.sources.claudeCredentialsPath || settings.defaults.sources.claudeCredentialsPath || '';
-  $('codex_dir').value = settings.values.sources.codexSessionsDir || settings.defaults.sources.codexSessionsDir || '';
-  currentProviders = (settings.values.providers || []).map(normalizeProvider);
-  providerTemplateOptions(settings.templates && settings.templates.providers);
-  renderProviders();
-}
-
-function loadThemeControls() {
-  const theme = themeApi.readTheme();
-  const preset = themeApi.PRESETS[theme.preset] || themeApi.PRESETS.cyberpunk;
-  $('theme_preset').value = theme.preset;
-  $('accent_primary').value = theme.custom.accentPrimary || preset.accentPrimary || '#57E7FF';
-  $('accent_secondary').value = theme.custom.accentSecondary || preset.accentSecondary || '#FF4FD8';
-  $('bg_base').value = theme.custom.bgBase || preset.bgBase || '#080B12';
-  $('panel_base').value = theme.custom.panelBase || preset.panelBase || '#0D1220';
-  syncColorHexLabels();
-}
-
-function syncColorHexLabels() {
-  ['accent_primary', 'accent_secondary', 'bg_base', 'panel_base'].forEach((id) => {
-    const input = $(id);
-    const label = input && input.nextElementSibling;
-    if (label && label.classList.contains('color-hex')) label.textContent = (input.value || '').toUpperCase();
-  });
-}
-document.addEventListener('input', (event) => {
-  if (event.target && event.target.matches('input[type="color"][data-hex]')) syncColorHexLabels();
-});
-
-function themeFromControls() {
-  const presetName = $('theme_preset').value;
-  const preset = themeApi.PRESETS[presetName] || themeApi.PRESETS.cyberpunk;
-  const panelBase = $('panel_base').value || preset.panelBase;
-  return themeApi.normalizeTheme({
-    preset: presetName,
-    custom: {
-      accentPrimary: $('accent_primary').value || preset.accentPrimary,
-      accentSecondary: $('accent_secondary').value || preset.accentSecondary,
-      bgBase: $('bg_base').value || preset.bgBase,
-      panelBase,
-      panelAlt: preset.panelAlt || panelBase
-    }
-  });
-}
-
-function previewThemeFromControls() {
-  const theme = themeFromControls();
-  themeApi.applyTheme(theme);
-  return theme;
-}
-
-function saveThemeFromControls() {
-  return themeApi.writeTheme(themeFromControls());
-}
-
-function applyPresetToControls() {
-  const presetName = $('theme_preset').value;
-  const preset = themeApi.PRESETS[presetName] || themeApi.PRESETS.cyberpunk;
-  $('accent_primary').value = preset.accentPrimary;
-  $('accent_secondary').value = preset.accentSecondary;
-  $('bg_base').value = preset.bgBase;
-  $('panel_base').value = preset.panelBase;
-  previewThemeFromControls();
-}
-
-async function saveSettings(event) {
-  event.preventDefault();
-  const payload = {
-    sources: {
-      claudeCredentialsPath: $('claude_path').value.trim(),
-      codexSessionsDir: $('codex_dir').value.trim(),
-    },
-    providers: [],
-  };
-  syncProvidersFromDom();
-  payload.providers = currentProviders;
-  saveThemeFromControls();
-  const response = await fetch('/api/settings', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const body = await response.json();
-  setStatus(response.ok ? 'Saved' : (body.error || 'Save failed'), response.ok);
-  if (response.ok) await loadSettings();
-}
-
-async function testSource(source) {
-  setStatus('Testing ' + source + '...', true);
-  const response = await fetch('/api/settings/test?source=' + encodeURIComponent(source), { cache: 'no-store' });
-  const body = await response.json();
-  setStatus(body.message || (body.ok ? 'OK' : 'Failed'), Boolean(body.ok));
-}
-
-document.getElementById('settings_form').addEventListener('submit', saveSettings);
-document.addEventListener('click', (event) => {
-  const button = event.target && event.target.closest ? event.target.closest('[data-test]') : null;
-  if (button) testSource(button.getAttribute('data-test')).catch((error) => setStatus('Test failed', false));
-  const providerTest = event.target && event.target.closest ? event.target.closest('[data-provider-test]') : null;
-  if (providerTest) {
-    syncProvidersFromDom();
-    testSource(providerTest.getAttribute('data-provider-test')).catch((error) => setStatus('Test failed', false));
+function sendHtmlShell(response, name, injections) {
+  let html = readPublicFile(name);
+  if (html === null) throw new Error('missing public/' + name);
+  for (const [marker, value] of Object.entries(injections || {})) {
+    html = html.replace(marker, value);
   }
-  const providerDelete = event.target && event.target.closest ? event.target.closest('[data-provider-delete]') : null;
-  if (providerDelete) {
-    syncProvidersFromDom();
-    currentProviders.splice(Number(providerDelete.getAttribute('data-provider-delete')), 1);
-    renderProviders();
-  }
-});
-document.getElementById('add_provider').addEventListener('click', addProviderFromTemplate);
-document.getElementById('theme_preset').addEventListener('change', applyPresetToControls);
-document.getElementById('theme_reset').addEventListener('click', () => {
-  $('theme_preset').value = 'cyberpunk';
-  applyPresetToControls();
-});
-for (const id of Object.values(themeFields)) {
-  document.getElementById(id).addEventListener('input', previewThemeFromControls);
+  response.writeHead(200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  response.end(html);
 }
-loadThemeControls();
-loadSettings().catch(() => setStatus('Could not load settings', false));
-</script>
-</body>
-</html>`;
+
+// JSON destined for an inline <script>: escape "<" so a "</script>" inside
+// the data can never terminate the tag early.
+function bootStateScript(state) {
+  return '<script>window.__BOOT__ = ' + JSON.stringify(state).replace(/</g, '\\u003c') + ';</script>';
 }
 
 const server = http.createServer(async (request, response) => {
@@ -3401,7 +1747,7 @@ const server = http.createServer(async (request, response) => {
     if (requestPath === '/api/settings' && request.method === 'POST') {
       const body = await readRequestJson(request);
       mergeSettingsConfig(body);
-      claudeApiCache = { attemptedAt: 0, data: null, error: '' };
+      claudeApiCache = { attemptedAt: 0, data: null, error: '', failures: 0 };
       codexCache = { fetchedAt: 0, data: null };
       detailsCache = { fetchedAt: 0, data: null };
       clearProviderCache();
@@ -3425,32 +1771,42 @@ const server = http.createServer(async (request, response) => {
     }
 
     if (requestPath === '/details' || requestPath === '/details/') {
-      response.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
-      });
-      response.end(detailsPageHtml());
+      sendHtmlShell(response, 'details.html');
       return;
     }
 
     if (requestPath === '/settings' || requestPath === '/settings/') {
-      response.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
-      });
-      response.end(settingsPageHtml());
+      sendHtmlShell(response, 'settings.html');
       return;
     }
 
-    response.writeHead(200, {
-      'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'no-store',
-    });
-    let initialUsage = null;
+    if (requestPath.startsWith('/assets/')) {
+      const type = STATIC_CONTENT_TYPES[path.extname(requestPath)];
+      const body = type ? readPublicFile(requestPath.slice(1)) : null;
+      if (body === null) {
+        response.writeHead(404, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        response.end(JSON.stringify({ error: 'Not found' }));
+        return;
+      }
+      response.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+      response.end(body);
+      return;
+    }
+
+    let bootState = null;
     try {
-      initialUsage = { displayMode: DISPLAY_MODE, claude: await getClaudeUsage(), codex: await getCodexUsage() };
-    } catch (error) { /* skeleton fallback */ }
-    response.end(pageHtml(initialUsage));
+      bootState = {
+        initialUsage: { displayMode: DISPLAY_MODE, claude: await getClaudeUsage(), codex: await getCodexUsage() },
+        displayMode: DISPLAY_MODE,
+        alertPercent: ALERT_PERCENT,
+      };
+    } catch (error) { /* client falls back to fetching /api/usage */ }
+    sendHtmlShell(response, 'index.html', {
+      '<!--BOOT_STATE-->': bootState ? bootStateScript(bootState) : '',
+    });
   } catch (error) {
     response.writeHead(500, {
       'Content-Type': 'application/json; charset=utf-8',

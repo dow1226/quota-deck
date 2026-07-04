@@ -21,6 +21,14 @@ function writeLine(filePath, value) {
 }
 
 function loadServer(env) {
+  // Every load gets an isolated last-good cache unless the test overrides it:
+  // the default path is the repo root, which tests must never touch.
+  if (!('CLAUDE_LAST_GOOD_CACHE' in env)) {
+    env = {
+      ...env,
+      CLAUDE_LAST_GOOD_CACHE: path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'lastgood-')), 'last-good.json'),
+    };
+  }
   const keys = Object.keys(env);
   const previous = {};
   for (const key of keys) {
@@ -200,19 +208,23 @@ test('Claude OAuth refresh persistence preserves unrelated credential fields and
   assert.equal(savedCredentials.claudeAiOauth.accessToken, 'fresh-token');
   assert.equal(savedCredentials.claudeAiOauth.refreshToken, 'rotated-refresh-token');
   assert.equal(typeof savedCredentials.claudeAiOauth.expiresAt, 'number');
-  assert.equal(renameCalls.length, 1);
-  assert.equal(renameCalls[0].to, credentialsPath);
-  assert.equal(path.dirname(renameCalls[0].from), tmp);
-  assert.equal(renameCalls[0].fromExistsBeforeRename, true);
+  // The last-good cache writes by rename too; only the credentials write is
+  // under test here.
+  const credentialRenames = renameCalls.filter((call) => call.to === credentialsPath);
+  assert.equal(credentialRenames.length, 1);
+  assert.equal(path.dirname(credentialRenames[0].from), tmp);
+  assert.equal(credentialRenames[0].fromExistsBeforeRename, true);
 });
 
 test('Codex usage scans all session files and marks old snapshots stale', (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-codex-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
+  // Two hours old: stale by the 60s threshold below, but still young enough
+  // to show numbers (the hide-entirely cutoff is CODEX_FALLBACK_MAX_MS).
   const oldSession = path.join(tmp, '2026', '06', '01', 'rollout-2026-06-01T01-00-00-old.jsonl');
   writeLine(oldSession, {
-    timestamp: '2026-06-01T01:00:00.000Z',
+    timestamp: new Date(Date.now() - 2 * 3600000).toISOString(),
     payload: {
       type: 'token_count',
       rate_limits: {
@@ -253,7 +265,9 @@ test('Claude usage marks fallback cache stale when OAuth refresh cannot reach to
     },
   });
   writeJson(cachePath, {
-    fetchedAt: Date.parse('2026-07-02T20:32:58.447Z'),
+    // Recent enough for the numbers to stay visible (hide cutoff is
+    // CLAUDE_FALLBACK_MAX_MS), old enough to be stale by age.
+    fetchedAt: Date.now() - 10 * 60000,
     rate_limits: {
       five_hour: { used_percentage: 23, resets_at: 1783004400 },
       seven_day: { used_percentage: 20, resets_at: 1783260000 },
@@ -549,6 +563,8 @@ test('settings page exposes local browser theme presets and color pickers', asyn
     const settingsHtml = await (await fetch(baseUrl + '/settings')).text();
     const mainHtml = await (await fetch(baseUrl + '/')).text();
     const koboHtml = await (await fetch(baseUrl + '/k')).text();
+    const themeBootJs = await (await fetch(baseUrl + '/assets/theme-boot.js')).text();
+    const settingsJs = await (await fetch(baseUrl + '/assets/settings.js')).text();
 
     assert.match(settingsHtml, /<select id="theme_preset" name="themePreset">/);
     assert.match(settingsHtml, /<option value="cyberpunk">Cyberpunk<\/option>/);
@@ -559,10 +575,12 @@ test('settings page exposes local browser theme presets and color pickers', asyn
     assert.match(settingsHtml, /name="panelBase"/);
     assert.match(settingsHtml, /id="provider_list"/);
     assert.match(settingsHtml, />ADD PROVIDER<\/button>/);
-    assert.match(settingsHtml, /ProviderTemplates/);
-    assert.match(settingsHtml, /usage-dashboard-theme/);
-    assert.match(mainHtml, /usage-dashboard-theme/);
-    assert.doesNotMatch(koboHtml, /usage-dashboard-theme/);
+    assert.match(settingsJs, /ProviderTemplates/);
+    assert.match(settingsJs, /settings\.templates/);
+    assert.match(themeBootJs, /usage-dashboard-theme/);
+    assert.match(settingsHtml, /<script src="\/assets\/theme-boot\.js"><\/script>/);
+    assert.match(mainHtml, /<script src="\/assets\/theme-boot\.js"><\/script>/);
+    assert.doesNotMatch(koboHtml, /theme-boot/);
   });
 });
 
@@ -635,4 +653,279 @@ test('Claude usage serves last-good API snapshot during a 429 window, not the ol
   const second = await mod.__test.getClaudeUsage();
   assert.equal(second.source, 'oauth-api-last-good', 'must serve last good API data, not statusline cache');
   assert.ok(usageCalls >= 2, 'second call attempted the API');
+  assert.equal(second.stale, false, 'a seconds-old last-good snapshot is not stale just because upstream 429s');
+  assert.equal(second.staleReason, '');
+});
+
+test('an aged last-good snapshot goes stale with the upstream error attached', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-lastgood-aged-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const credentialsPath = path.join(tmp, '.credentials.json');
+  writeJson(credentialsPath, {
+    claudeAiOauth: {
+      accessToken: 'live-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600000,
+    },
+  });
+
+  let usageCalls = 0;
+  const originalFetch = global.fetch;
+  global.fetch = async (url) => {
+    if (String(url).includes('/api/oauth/usage')) {
+      usageCalls += 1;
+      if (usageCalls === 1) {
+        return new Response(JSON.stringify({
+          five_hour: { utilization: 42, resets_at: new Date(Date.now() + 3600000).toISOString() },
+          seven_day: { utilization: 33, resets_at: new Date(Date.now() + 86400000).toISOString() },
+        }), { status: 200 });
+      }
+      return new Response('rate limited', { status: 429 });
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+  t.after(() => { global.fetch = originalFetch; });
+
+  const { mod, restore } = loadServer({
+    CLAUDE_CREDENTIALS: credentialsPath,
+    CLAUDE_USAGE_CACHE: path.join(tmp, 'usage-cache.json'),
+    CLAUDE_API_CACHE_MS: '0',
+    CLAUDE_USAGE_STALE_MS: '0',
+    CLAUDE_USAGE_API: 'https://example.test/api/oauth/usage',
+  });
+  t.after(restore);
+
+  const first = await mod.__test.getClaudeUsage();
+  assert.equal(first.source, 'oauth-api');
+  await new Promise((resolve) => setTimeout(resolve, 15));
+
+  const second = await mod.__test.getClaudeUsage();
+  assert.equal(second.source, 'oauth-api-last-good');
+  assert.equal(second.stale, true, 'with a zero stale window any age is stale');
+  assert.match(second.staleReason, /snapshot older than \d+m · usage API failed HTTP 429/);
+});
+
+test('a 429 with Retry-After defers the next API attempt', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-retry-after-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const credentialsPath = path.join(tmp, '.credentials.json');
+  writeJson(credentialsPath, {
+    claudeAiOauth: {
+      accessToken: 'live-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600000,
+    },
+  });
+
+  let usageCalls = 0;
+  const originalFetch = global.fetch;
+  global.fetch = async (url) => {
+    if (String(url).includes('/api/oauth/usage')) {
+      usageCalls += 1;
+      return new Response('rate limited', {
+        status: 429,
+        headers: { 'retry-after': '60' },
+      });
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+  t.after(() => { global.fetch = originalFetch; });
+
+  const { mod, restore } = loadServer({
+    CLAUDE_CREDENTIALS: credentialsPath,
+    CLAUDE_USAGE_CACHE: path.join(tmp, 'usage-cache.json'),
+    CLAUDE_API_CACHE_MS: '0',
+    CLAUDE_USAGE_API: 'https://example.test/api/oauth/usage',
+  });
+  t.after(restore);
+
+  await mod.__test.getClaudeUsage();
+  assert.equal(usageCalls, 1);
+
+  // Backoff with CLAUDE_API_CACHE_MS=0 would allow an immediate retry;
+  // the Retry-After: 60 must hold it back.
+  await mod.__test.getClaudeUsage();
+  assert.equal(usageCalls, 1, 'Retry-After must defer the next attempt');
+});
+
+test('settings save does not silently stop Claude API polling (failures reset regression)', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-settings-reset-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const credentialsPath = path.join(tmp, '.credentials.json');
+  writeJson(credentialsPath, {
+    claudeAiOauth: {
+      accessToken: 'valid-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600000,
+    },
+  });
+
+  const { mod, restore } = loadServer({
+    DASHBOARD_CONFIG: path.join(tmp, 'config.json'),
+    CLAUDE_CREDENTIALS: credentialsPath,
+    CLAUDE_USAGE_CACHE: path.join(tmp, 'usage-cache.json'),
+    CLAUDE_USAGE_API: 'https://usage.example.test/api/oauth/usage',
+    CLAUDE_API_CACHE_MS: '0',
+    CODEX_SESSIONS_DIR: path.join(tmp, 'sessions'),
+  });
+  t.after(restore);
+
+  const originalFetch = global.fetch;
+  let usageCalls = 0;
+  global.fetch = async (url, options) => {
+    if (String(url).startsWith('https://usage.example.test/')) {
+      usageCalls += 1;
+      return {
+        ok: true,
+        json: async () => ({
+          five_hour: { utilization: 11, resets_at: 1783200000 },
+          seven_day: { utilization: 22, resets_at: 1783300000 },
+        }),
+      };
+    }
+    return originalFetch(url, options);
+  };
+  t.after(() => { global.fetch = originalFetch; });
+
+  const first = await mod.__test.getClaudeUsage();
+  assert.equal(first.source, 'oauth-api');
+  assert.equal(usageCalls, 1);
+
+  await withListeningServer(mod.server, async (baseUrl) => {
+    const saveResponse = await originalFetch(baseUrl + '/api/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sources: {} }),
+    });
+    assert.equal(saveResponse.status, 200);
+  });
+
+  // The reset cache must keep a numeric failures counter; a missing field
+  // turns the backoff window into NaN and polling never resumes.
+  const second = await mod.__test.getClaudeUsage();
+  assert.equal(usageCalls, 2, 'Claude API polling must resume after a settings save');
+  assert.equal(second.source, 'oauth-api');
+});
+
+test('last-good snapshot survives a server restart via the on-disk cache', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-lastgood-persist-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const credentialsPath = path.join(tmp, '.credentials.json');
+  const lastGoodPath = path.join(tmp, 'last-good.json');
+  writeJson(credentialsPath, {
+    claudeAiOauth: {
+      accessToken: 'live-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600000,
+    },
+  });
+
+  let mode = 'ok';
+  const originalFetch = global.fetch;
+  global.fetch = async (url) => {
+    if (String(url).includes('/api/oauth/usage')) {
+      if (mode === 'ok') {
+        return new Response(JSON.stringify({
+          five_hour: { utilization: 42, resets_at: new Date(Date.now() + 3600000).toISOString() },
+          seven_day: { utilization: 33, resets_at: new Date(Date.now() + 86400000).toISOString() },
+        }), { status: 200 });
+      }
+      return new Response('rate limited', { status: 429 });
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+  t.after(() => { global.fetch = originalFetch; });
+
+  const env = {
+    CLAUDE_CREDENTIALS: credentialsPath,
+    CLAUDE_USAGE_CACHE: path.join(tmp, 'usage-cache.json'),
+    CLAUDE_LAST_GOOD_CACHE: lastGoodPath,
+    CLAUDE_API_CACHE_MS: '0',
+    CLAUDE_USAGE_API: 'https://example.test/api/oauth/usage',
+  };
+
+  const first = loadServer(env);
+  const good = await first.mod.__test.getClaudeUsage();
+  assert.equal(good.source, 'oauth-api');
+  first.restore();
+  assert.ok(fs.existsSync(lastGoodPath), 'last-good cache must be written on success');
+
+  // "Restart": fresh module instance, upstream now hard-429s from the start.
+  mode = 'rate-limited';
+  const second = loadServer(env);
+  t.after(second.restore);
+  const usage = await second.mod.__test.getClaudeUsage();
+  assert.equal(usage.source, 'oauth-api-last-good', 'restored from disk, not the statusline cache');
+  assert.equal(usage.stale, false);
+  assert.equal(usage.five.used, 42);
+});
+
+test('ancient statusline cache hides its numbers instead of showing them', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-ancient-cache-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const credentialsPath = path.join(tmp, '.credentials.json');
+  const cachePath = path.join(tmp, 'usage-cache.json');
+  writeJson(credentialsPath, {
+    claudeAiOauth: {
+      accessToken: 'expired-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() - 1000,
+    },
+  });
+  writeJson(cachePath, {
+    fetchedAt: Date.now() - 47 * 3600000,
+    rate_limits: {
+      five_hour: { used_percentage: 23, resets_at: 1783004400 },
+      seven_day: { used_percentage: 20, resets_at: 1783260000 },
+    },
+  });
+
+  const originalFetch = global.fetch;
+  global.fetch = async () => { throw new Error('dns unavailable'); };
+  t.after(() => { global.fetch = originalFetch; });
+
+  const { mod, restore } = loadServer({
+    CLAUDE_CREDENTIALS: credentialsPath,
+    CLAUDE_USAGE_CACHE: cachePath,
+    CLAUDE_API_CACHE_MS: '0',
+  });
+  t.after(restore);
+
+  const usage = await mod.__test.getClaudeUsage();
+  assert.equal(usage.source, 'claude-statusline-cache');
+  assert.equal(usage.stale, true);
+  assert.equal(usage.five, null, 'two-day-old numbers must be hidden');
+  assert.equal(usage.seven, null);
+  assert.match(usage.staleReason, /statusline cache 47h old, numbers hidden/);
+});
+
+test('ancient codex session snapshot hides its numbers instead of showing them', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-codex-ancient-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  writeLine(path.join(tmp, '2026', '06', '01', 'rollout-ancient.jsonl'), {
+    timestamp: new Date(Date.now() - 25 * 3600000).toISOString(),
+    payload: {
+      type: 'token_count',
+      rate_limits: {
+        primary: { used_percent: 41, resets_at: 1780320000 },
+        secondary: { used_percent: 47, resets_at: 1780920000 },
+      },
+    },
+  });
+
+  const { mod, restore } = loadServer({ CODEX_SESSIONS_DIR: tmp });
+  t.after(restore);
+
+  const usage = mod.__test.readCodexUsage();
+  assert.equal(usage.source, 'codex-session-rate-limits');
+  assert.equal(usage.stale, true);
+  assert.equal(usage.five, null, 'day-old snapshot numbers must be hidden');
+  assert.equal(usage.seven, null);
+  assert.match(usage.staleReason, /session snapshot 25h old, numbers hidden/);
 });
