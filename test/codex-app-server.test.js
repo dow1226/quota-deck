@@ -81,11 +81,110 @@ test('parseAppServerRateLimits maps windows and converts reset seconds to ms', (
     const snapshot = mod.__test.parseAppServerRateLimits(FAKE_RATE_LIMITS, 123456);
     assert.deepEqual(snapshot, {
       fetchedAt: 123456,
-      five: { used: 41, resetAt: 1783183885000 },
-      seven: { used: 47, resetAt: 1783393208000 },
+      five: { used: 41, resetAt: 1783183885000, windowMinutes: 300 },
+      seven: { used: 47, resetAt: 1783393208000, windowMinutes: 10080 },
+      credits: null,
+      planType: null,
+      resetCredits: null,
     });
     assert.equal(mod.__test.parseAppServerRateLimits({ rateLimits: {} }), null);
     assert.equal(mod.__test.parseAppServerRateLimits(null), null);
+  } finally {
+    restore();
+  }
+});
+
+// The 2026-07 upstream shape: the weekly window arrives as `primary`, the
+// 5-hour window is gone, and account credits ride along.
+const WEEKLY_ONLY_RATE_LIMITS = {
+  rateLimits: {
+    limitId: 'codex',
+    primary: { usedPercent: 3, windowDurationMins: 10080, resetsAt: 1784498805 },
+    secondary: null,
+    credits: { hasCredits: true, unlimited: false, balance: '590.1231250000' },
+    planType: 'plus',
+  },
+  rateLimitResetCredits: { availableCount: 3 },
+};
+
+test('parseAppServerRateLimits classifies the weekly-only shape by duration', () => {
+  const { mod, restore } = loadServer({ CODEX_APPSERVER_DISABLED: '1' });
+  try {
+    const snapshot = mod.__test.parseAppServerRateLimits(WEEKLY_ONLY_RATE_LIMITS, 123456);
+    assert.deepEqual(snapshot, {
+      fetchedAt: 123456,
+      five: null,
+      seven: { used: 3, resetAt: 1784498805000, windowMinutes: 10080 },
+      credits: { balance: 590.123125, unlimited: false },
+      planType: 'plus',
+      resetCredits: 3,
+    });
+  } finally {
+    restore();
+  }
+});
+
+test('classifyCodexWindows keeps the positional mapping when durations are missing', () => {
+  const { mod, restore } = loadServer({ CODEX_APPSERVER_DISABLED: '1' });
+  try {
+    const primary = { used: 41, resetAt: 1, windowMinutes: null };
+    const secondary = { used: 47, resetAt: 2, windowMinutes: null };
+    assert.deepEqual(
+      mod.__test.classifyCodexWindows(primary, secondary),
+      { five: primary, seven: secondary },
+    );
+    assert.deepEqual(mod.__test.classifyCodexWindows(null, null), { five: null, seven: null });
+  } finally {
+    restore();
+  }
+});
+
+test('classifyCodexWindows classifies per window and never drops one', () => {
+  const { mod, restore } = loadServer({ CODEX_APPSERVER_DISABLED: '1' });
+  try {
+    // Mixed shape: a known-weekly primary must land in the long slot even
+    // when its sibling lacks a duration (the sibling takes the free slot).
+    const weekly = { used: 10, resetAt: 1, windowMinutes: 10080 };
+    const unknown = { used: 20, resetAt: 2, windowMinutes: null };
+    assert.deepEqual(
+      mod.__test.classifyCodexWindows(weekly, unknown),
+      { five: unknown, seven: weekly },
+    );
+
+    // Two long windows: the second spills into the free slot instead of
+    // vanishing (its label derives from windowMinutes downstream).
+    const monthly = { used: 55, resetAt: 3, windowMinutes: 43200 };
+    assert.deepEqual(
+      mod.__test.classifyCodexWindows(weekly, monthly),
+      { five: monthly, seven: weekly },
+    );
+
+    // Two short windows spill symmetrically.
+    const fiveHour = { used: 20, resetAt: 4, windowMinutes: 300 };
+    const tenHour = { used: 90, resetAt: 5, windowMinutes: 600 };
+    assert.deepEqual(
+      mod.__test.classifyCodexWindows(fiveHour, tenHour),
+      { five: fiveHour, seven: tenHour },
+    );
+  } finally {
+    restore();
+  }
+});
+
+test('normalizeCodexCredits handles both wire formats and no-credit accounts', () => {
+  const { mod, restore } = loadServer({ CODEX_APPSERVER_DISABLED: '1' });
+  try {
+    assert.deepEqual(
+      mod.__test.normalizeCodexCredits({ hasCredits: true, unlimited: false, balance: '12.5' }),
+      { balance: 12.5, unlimited: false },
+    );
+    assert.deepEqual(
+      mod.__test.normalizeCodexCredits({ has_credits: true, unlimited: true, balance: null }),
+      { balance: null, unlimited: true },
+    );
+    assert.equal(mod.__test.normalizeCodexCredits({ hasCredits: false, balance: '5' }), null);
+    assert.equal(mod.__test.normalizeCodexCredits(null), null);
+    assert.equal(mod.__test.normalizeCodexCredits({ balance: 'not-a-number' }), null);
   } finally {
     restore();
   }

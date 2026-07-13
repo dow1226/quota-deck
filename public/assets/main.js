@@ -114,13 +114,57 @@ function setMetric(prefix, data, baseColor) {
 
 const INITIAL_USAGE = BOOT.initialUsage || null;
 
+function windowLabel(windowData, fallback) {
+  const minutes = windowData && windowData.windowMinutes;
+  if (typeof minutes !== 'number') return fallback;
+  if (minutes === 300) return '5 hours';
+  if (minutes === 10080) return 'Weekly';
+  if (minutes < 60) return minutes + ' min';
+  if (minutes < 1440) return Math.round(minutes / 60) + ' hours';
+  return Math.round(minutes / 1440) + ' days';
+}
+
+function creditsBalanceText(credits) {
+  if (credits && credits.unlimited) return '∞';
+  const balance = credits ? credits.balance : null;
+  if (typeof balance !== 'number' || !isFinite(balance)) return '--';
+  return balance >= 100 ? String(Math.round(balance)) : String(Math.round(balance * 10) / 10);
+}
+
+// Codex quota is weekly-only since 2026-07. The card's second slot shows the
+// short window when upstream still reports one (old snapshots, older Codex
+// versions), otherwise the account's credits balance.
+function setCodexExtra(codex) {
+  const label = $('label_codex_extra');
+  if (codex.five && typeof codex.five.used === 'number') {
+    if (label) label.textContent = windowLabel(codex.five, '5 hours');
+    setMetric('codex_extra', codex.five, COLORS.codex);
+    return;
+  }
+  if (label) label.textContent = 'Credits';
+  const number = $('num_codex_extra');
+  const percent = $('pct_codex_extra');
+  const bar = $('bar_codex_extra');
+  const reset = $('reset_codex_extra');
+  const value = creditsBalanceText(codex.credits);
+  number.textContent = value;
+  number.style.color = value === '--' ? COLORS.faint : COLORS.codex;
+  percent.textContent = '';
+  bar.style.width = '0';
+  reset.textContent = typeof codex.resetCredits === 'number' && codex.resetCredits > 0
+    ? 'resets ×' + codex.resetCredits
+    : '';
+}
+
 function applyUsage(usage) {
   const claude = usage.claude || {};
   const codex = usage.codex || {};
   setMetric('claude_five', claude.five, COLORS.claude);
   setMetric('claude_seven', claude.seven, COLORS.claude);
-  setMetric('codex_five', codex.five, COLORS.codex);
+  const weeklyLabel = $('label_codex_seven');
+  if (weeklyLabel) weeklyLabel.textContent = windowLabel(codex.seven, 'Weekly');
   setMetric('codex_seven', codex.seven, COLORS.codex);
+  setCodexExtra(codex);
   setFreshness('claude', claude);
   setFreshness('codex', codex);
 }

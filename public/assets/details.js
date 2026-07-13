@@ -36,6 +36,16 @@ function resetText(ts) {
   return hours > 0 ? 'resets in ' + hours + 'h ' + min + 'm' : 'resets in ' + min + 'm';
 }
 
+function limitWindowName(win, fallback) {
+  const minutes = win && win.window_minutes;
+  if (typeof minutes !== 'number') return fallback;
+  if (minutes === 300) return '5h';
+  if (minutes === 10080) return 'weekly';
+  if (minutes < 60) return minutes + 'min';
+  if (minutes < 1440) return Math.round(minutes / 60) + 'h';
+  return Math.round(minutes / 1440) + 'd';
+}
+
 function td(text, cls) {
   return '<td' + (cls ? ' class="' + cls + '"' : '') + '>' + text + '</td>';
 }
@@ -163,15 +173,35 @@ async function refreshDetails() {
   $('hermes_tokens').textContent = fmtTokens(ht.inputTokens + ht.outputTokens);
   $('hermes_sub').innerHTML = fmtFull(ht.requests) + ' turns · ' + '<span class="money">' + fmtCost(ht.estimatedCostUsd) + '</span> est. API cost';
 
-  if (limit && limit.primary) {
-    const used = Math.round(limit.primary.used_percent || 0);
-    const remaining = Math.max(0, 100 - used);
-    const weeklyUsed = Math.round((limit.secondary && limit.secondary.used_percent) || 0);
+  // Windows are classified by advertised duration (Codex went weekly-only in
+  // 2026-07); payloads without durations keep the old positional meaning
+  // (primary=5h, secondary=weekly). A window whose slot is already taken
+  // spills into the free one instead of being dropped.
+  const limitSlots = { short: null, long: null };
+  if (limit) {
+    [[limit.primary, 'short'], [limit.secondary, 'long']].forEach(([win, positional]) => {
+      if (!win || typeof win.used_percent !== 'number') return;
+      const preferred = typeof win.window_minutes === 'number'
+        ? (win.window_minutes >= 1440 ? 'long' : 'short')
+        : positional;
+      const slot = limitSlots[preferred] ? (preferred === 'short' ? 'long' : 'short') : preferred;
+      if (!limitSlots[slot]) limitSlots[slot] = win;
+    });
+  }
+  const weeklyWin = limitSlots.long;
+  const shortWin = limitSlots.short;
+  if (weeklyWin || shortWin) {
+    const weeklyUsed = Math.round((weeklyWin && weeklyWin.used_percent) || 0);
     const weeklyRemaining = Math.max(0, 100 - weeklyUsed);
-    $('limit_value').textContent = remaining + '% left';
-    $('limit_value').className = (limit.primary.used_percent || 0) >= ALERT_PERCENT ? 'metric-value warn' : 'metric-value';
-    $('limit_sub').textContent = '5h used ' + used + '% · weekly left ' + weeklyRemaining + '% (used ' + weeklyUsed + '%) · '
-      + resetText((limit.primary.resets_at || 0) * 1000) + ' · ' + age(codex.latestRateLimits.timestamp);
+    const headline = weeklyWin || shortWin;
+    $('limit_value').textContent = Math.max(0, 100 - Math.round(headline.used_percent || 0)) + '% left';
+    $('limit_value').className = (headline.used_percent || 0) >= ALERT_PERCENT ? 'metric-value warn' : 'metric-value';
+    const parts = [];
+    if (shortWin) parts.push(limitWindowName(shortWin, '5h') + ' used ' + Math.round(shortWin.used_percent || 0) + '%');
+    if (weeklyWin) parts.push(limitWindowName(weeklyWin, 'weekly') + ' left ' + weeklyRemaining + '% (used ' + weeklyUsed + '%)');
+    parts.push(resetText((headline.resets_at || 0) * 1000));
+    parts.push(age(codex.latestRateLimits.timestamp));
+    $('limit_sub').textContent = parts.join(' · ');
   } else {
     $('limit_value').textContent = '--';
     $('limit_sub').textContent = 'No Codex rate snapshot found';

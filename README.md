@@ -53,7 +53,9 @@ Claude Code 的 statusline 快取**只在互動 session 時更新** — 你用�
 ## 特色
 
 - **Claude 即時額度** — 5h / 週視窗、重置倒數；OAuth token 過期自動續期並原子寫回
-- **Codex 額度** — 最新 rate-limits 快照 + 資料齡標示
+- **Codex 額度** — 週配額 + credits 餘額(2026-07 上游取消 5h 視窗後的新制);窗口按實際時長歸類,舊版 Codex 仍報 5h 視窗時照樣顯示
+  - **Credits 是什麼**:OpenAI 的加購額度,[1,000 credits = $40](https://x.com/OpenAIDevs/status/1983956898786267619)(1 credit = $0.04)。週配額用完後 Codex 先吃訂閱內含額度、再按 token 扣 credits 繼續用([費率](https://learn.chatgpt.com/docs/pricing):GPT-5.5 input 125 / cached 12.5 / output 750 credits per M tokens),所以餘額會出現小數
+  - **resets ×N**:可用的限額重置券張數(`rateLimitResetCredits`,推薦獎勵等來源),用一張直接重置 rate limit,與 credits 餘額分開計
 - **自訂 Provider 餘額卡** — 內建 DeepSeek / OpenRouter / MiniMax 模板；Custom 模式接任何餘額 API（URL + `bearer`/`header:<n>`/`query:<n>` 認證 + `data.balance` 式取值路徑），單卡失敗不連坐
 - **Cyberpunk 主題** — preset + 自訂強調色/底色，即選即預覽
 - **電子紙模式（實驗性・未測試）** — `/kobo` 高對比純色頁面，為電子書閱讀器設計。**從沒在任何實機上測過，效果未知** — 我們自己的閱讀器還沒拿來試；它可能很好、也可能根本不能看。能動/不能動都歡迎回報

@@ -456,6 +456,46 @@ function normalizeCodexWindow(windowData) {
   return {
     used: windowData.used_percent,
     resetAt: windowData.resets_at ? windowData.resets_at * 1000 : null,
+    windowMinutes: typeof windowData.window_minutes === 'number' ? windowData.window_minutes : null,
+  };
+}
+
+// Codex dropped the fixed 5h/weekly pairing in 2026-07: `primary` became the
+// weekly window and `secondary` disappeared. Slots are therefore assigned by
+// advertised window duration; payloads without durations (older Codex
+// versions) keep the historical positional mapping.
+const CODEX_LONG_WINDOW_MINUTES = 24 * 60;
+
+function classifyCodexWindows(primary, secondary) {
+  // Per-window: duration decides the slot when advertised, position otherwise;
+  // if the preferred slot is taken the window spills into the free one instead
+  // of being dropped (labels derive from windowMinutes, so a spilled window
+  // still reads correctly).
+  const slots = { five: null, seven: null };
+  const entries = [
+    { win: primary, positional: 'five' },
+    { win: secondary, positional: 'seven' },
+  ];
+  for (const entry of entries) {
+    if (!entry.win) continue;
+    const preferred = typeof entry.win.windowMinutes === 'number'
+      ? (entry.win.windowMinutes >= CODEX_LONG_WINDOW_MINUTES ? 'seven' : 'five')
+      : entry.positional;
+    const slot = slots[preferred] ? (preferred === 'five' ? 'seven' : 'five') : preferred;
+    if (!slots[slot]) slots[slot] = entry.win;
+  }
+  return slots;
+}
+
+function normalizeCodexCredits(credits) {
+  if (!credits || typeof credits !== 'object') return null;
+  if (credits.hasCredits === false || credits.has_credits === false) return null;
+  const balance = credits.balance == null ? NaN : Number(credits.balance);
+  const unlimited = Boolean(credits.unlimited);
+  if (!Number.isFinite(balance) && !unlimited) return null;
+  return {
+    balance: Number.isFinite(balance) ? balance : null,
+    unlimited,
   };
 }
 
@@ -471,13 +511,15 @@ function annotateUsageSnapshot(snapshot, source, staleMs, now, forcedReason) {
   const ageReason = staleReasonForAge(fetchedAt, staleMs, now);
   const staleReason = forcedReason || ageReason;
   return {
+    // Extra account fields (codex credits/planType/resetCredits) ride along.
+    ...(snapshot || {}),
     fetchedAt,
     updatedAt: fetchedAt,
     source,
     stale: Boolean(staleReason),
     staleReason,
-    five: snapshot ? snapshot.five : null,
-    seven: snapshot ? snapshot.seven : null,
+    five: snapshot && snapshot.five ? snapshot.five : null,
+    seven: snapshot && snapshot.seven ? snapshot.seven : null,
   };
 }
 
@@ -867,10 +909,17 @@ function readCodexUsage(nowMs = Date.now()) {
     );
   }
 
+  const windows = classifyCodexWindows(
+    normalizeCodexWindow(newest.rateLimits.primary),
+    normalizeCodexWindow(newest.rateLimits.secondary),
+  );
   const snapshot = annotateUsageSnapshot({
     fetchedAt: newest.timestamp,
-    five: normalizeCodexWindow(newest.rateLimits.primary),
-    seven: normalizeCodexWindow(newest.rateLimits.secondary),
+    five: windows.five,
+    seven: windows.seven,
+    credits: normalizeCodexCredits(newest.rateLimits.credits),
+    planType: typeof newest.rateLimits.plan_type === 'string' ? newest.rateLimits.plan_type : null,
+    resetCredits: null,
   }, 'codex-session-rate-limits', CODEX_USAGE_STALE_MS, nowMs);
   return {
     ...snapshot,
@@ -883,15 +932,29 @@ function normalizeAppServerWindow(windowData) {
   return {
     used: windowData.usedPercent,
     resetAt: typeof windowData.resetsAt === 'number' ? windowData.resetsAt * 1000 : null,
+    windowMinutes: typeof windowData.windowDurationMins === 'number' ? windowData.windowDurationMins : null,
   };
 }
 
 function parseAppServerRateLimits(result, nowMs = Date.now()) {
   const rateLimits = result && result.rateLimits;
-  const five = normalizeAppServerWindow(rateLimits && rateLimits.primary);
-  const seven = normalizeAppServerWindow(rateLimits && rateLimits.secondary);
+  const { five, seven } = classifyCodexWindows(
+    normalizeAppServerWindow(rateLimits && rateLimits.primary),
+    normalizeAppServerWindow(rateLimits && rateLimits.secondary),
+  );
   if (!five && !seven) return null;
-  return { fetchedAt: nowMs, five, seven };
+  const resetCredits = result && result.rateLimitResetCredits
+    && typeof result.rateLimitResetCredits.availableCount === 'number'
+    ? result.rateLimitResetCredits.availableCount
+    : null;
+  return {
+    fetchedAt: nowMs,
+    five,
+    seven,
+    credits: normalizeCodexCredits(rateLimits && rateLimits.credits),
+    planType: rateLimits && typeof rateLimits.planType === 'string' ? rateLimits.planType : null,
+    resetCredits,
+  };
 }
 
 // Ask `codex app-server` for the account-level rate limits: a pure metadata
@@ -1494,7 +1557,47 @@ function koboMetric(label, windowData, mode) {
     + '</tr><tr class="barrow"><td colspan="4">' + koboBar(windowData, mode) + '</td></tr>';
 }
 
-function koboCard(name, usage, mode) {
+function formatCreditsBalance(balance) {
+  if (!Number.isFinite(balance)) return '--';
+  return balance >= 100 ? String(Math.round(balance)) : String(Math.round(balance * 10) / 10);
+}
+
+function codexWindowLabel(windowData, fallback) {
+  const minutes = windowData && windowData.windowMinutes;
+  if (typeof minutes !== 'number') return fallback;
+  if (minutes === 300) return '5 hours';
+  if (minutes === 10080) return 'weekly';
+  if (minutes < 60) return minutes + ' min';
+  if (minutes < 1440) return Math.round(minutes / 60) + ' hours';
+  return Math.round(minutes / 1440) + ' days';
+}
+
+function koboCreditsMetric(usage) {
+  const credits = usage.credits;
+  const value = credits && credits.unlimited
+    ? 'unlimited'
+    : credits && typeof credits.balance === 'number'
+      ? formatCreditsBalance(credits.balance)
+      : '--';
+  const note = typeof usage.resetCredits === 'number' && usage.resetCredits > 0
+    ? 'resets ×' + usage.resetCredits
+    : '';
+  return '<tr>'
+    + '<th>credits</th>'
+    + '<td class="num">' + value + '</td>'
+    + '<td class="reset">' + note + '</td>'
+    + '<td class="mark"></td>'
+    + '</tr><tr class="barrow"><td colspan="4"><div class="bar"><div class="fill" style="width:0%"></div></div></td></tr>';
+}
+
+function koboCard(name, usage, mode, isCodex = false) {
+  // Codex quota is weekly-only since 2026-07; the second row shows the short
+  // window when upstream still reports one, otherwise the credits balance.
+  const rows = isCodex
+    ? koboMetric(codexWindowLabel(usage.seven, 'weekly'), usage.seven, mode)
+      + (usage.five ? koboMetric(codexWindowLabel(usage.five, '5 hours'), usage.five, mode) : koboCreditsMetric(usage))
+    : koboMetric('5 hours', usage.five, mode)
+      + koboMetric('weekly', usage.seven, mode);
   return '<section class="card">'
     + '<div class="head">'
     + '<h2>' + name + '</h2>'
@@ -1502,8 +1605,7 @@ function koboCard(name, usage, mode) {
     + '</div>'
     + '<table>'
     + '<tbody>'
-    + koboMetric('5 hours', usage.five, mode)
-    + koboMetric('weekly', usage.seven, mode)
+    + rows
     + '</tbody>'
     + '</table>'
     + '</section>';
@@ -1644,7 +1746,7 @@ th {
     <p class="sub">KOBO / e-ink mode - showing ${formatModeLabel(mode)} - refresh ${Math.max(15, Math.round(KOBO_REFRESH_SECONDS))}s</p>
   </div>
   ${koboCard('Claude', claude, mode)}
-  ${koboCard('Codex', codex, mode)}
+  ${koboCard('Codex', codex, mode, true)}
   <div class="footer">
     <p>Generated ${generatedAt}. Short URLs: <strong>/k</strong> for remaining, <strong>/u</strong> for used.</p>
     <p>Long URLs also work: <strong>/kobo?mode=remaining</strong> and <strong>/kobo?mode=used</strong>.</p>
@@ -1838,6 +1940,8 @@ module.exports = {
     refreshClaudeOAuthWithReread,
     fetchCodexRateLimitsFromAppServer,
     parseAppServerRateLimits,
+    classifyCodexWindows,
+    normalizeCodexCredits,
     annotateUsageSnapshot,
     maskUrlCredentials,
     mergeMaskedUrl,

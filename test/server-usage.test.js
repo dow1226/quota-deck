@@ -250,6 +250,37 @@ test('Codex usage scans all session files and marks old snapshots stale', (t) =>
   assert.equal(usage.snapshotFile, oldSession);
 });
 
+test('Codex usage classifies weekly-only session snapshots by window duration', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-codex-weekly-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // The 2026-07 upstream shape: primary IS the weekly window, secondary gone.
+  const session = path.join(tmp, '2026', '07', '13', 'rollout-2026-07-13T01-00-00-new.jsonl');
+  writeLine(session, {
+    timestamp: new Date().toISOString(),
+    payload: {
+      type: 'token_count',
+      rate_limits: {
+        primary: { used_percent: 3, window_minutes: 10080, resets_at: 1784498805 },
+        secondary: null,
+        credits: null,
+        plan_type: 'plus',
+      },
+    },
+  });
+
+  const { mod, restore } = loadServer({ CODEX_SESSIONS_DIR: tmp });
+  t.after(restore);
+
+  const usage = mod.__test.readCodexUsage();
+
+  assert.equal(usage.five, null);
+  assert.equal(usage.seven.used, 3);
+  assert.equal(usage.seven.windowMinutes, 10080);
+  assert.equal(usage.credits, null);
+  assert.equal(usage.planType, 'plus');
+});
+
 test('Claude usage marks fallback cache stale when OAuth refresh cannot reach token endpoint', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-claude-refresh-fail-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
